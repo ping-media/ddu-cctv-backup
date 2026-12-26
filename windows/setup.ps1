@@ -19,7 +19,7 @@ if ($RegisterFor) {   # second, administrator part: create the nightly task
 
 if (-not $root.StartsWith("$env:USERPROFILE\", [StringComparison]::OrdinalIgnoreCase)) {
     # Elsewhere, other accounts could have planted files before the folder is locked below
-    Write-Host "Move this folder into $env:USERPROFILE (for example $env:USERPROFILE\cctv-backup) and run Setup there." -ForegroundColor Yellow
+    Write-Host "Wrong place. Delete this copy, copy the folder again from the original to $env:USERPROFILE\cctv-backup, and run Setup there." -ForegroundColor Yellow
     exit 1
 }
 if (-not (Get-Command py -ErrorAction SilentlyContinue)) {
