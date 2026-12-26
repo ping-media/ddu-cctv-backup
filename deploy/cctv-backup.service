@@ -1,0 +1,13 @@
+[Unit]
+Description=CCTV backup from NVR to S3
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=cctv-backup
+ExecStart=/usr/bin/python3 /opt/cctv-backup/backup.py
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes

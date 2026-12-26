@@ -1,0 +1,9 @@
+*.env
+!config.example.env
+*.cpv
+*.mp4
+__pycache__/
+.remember/
+.venv/
+backup.log
+*.lock

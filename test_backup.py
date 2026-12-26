@@ -1,0 +1,165 @@
+"""Run: python3 test_backup.py   (standard library only; uses a fake NVR and a fake S3)"""
+import datetime as dt, hashlib, re, struct, tempfile, threading, unittest
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qs, urlparse
+
+import backup
+from convert import dav_frames
+
+backup.RETRY_WAIT = 0
+backup.log = lambda msg: None
+NOW = dt.datetime(2026, 12, 25, 0, 15)
+SIZE = 300_000
+
+
+class FakeNVR(BaseHTTPRequestHandler):
+    """Digest login like the real one, and hourly files that start 7 s late like cameras 3-16."""
+    protocol_version = "HTTP/1.0"
+
+    def log_message(self, *a): pass
+
+    def reply(self, code, body=b"", headers=()):
+        self.send_response(code)
+        for h in headers: self.send_header(*h)
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self):
+        srv, auth = self.server, self.headers.get("Authorization")
+        if not auth:
+            return self.reply(401, headers=[("WWW-Authenticate", 'Digest realm="r", qop="auth", nonce="1", opaque=""')])
+        a = dict(re.findall(r'(\w+)="?([^",]+)"?', auth))
+        md5 = lambda s: hashlib.md5(s.encode()).hexdigest()
+        want = md5(":".join([md5('admin:r:p"a=s#s'), a["nonce"], a["nc"], a["cnonce"], "auth", md5("GET:" + self.path)]))
+        if a["response"] != want or a["uri"] != self.path:
+            srv.refused += 1
+            return self.reply(401, headers=[("WWW-Authenticate", 'Digest realm="r", qop="auth", nonce="2"')])
+        q = {k: v[0] for k, v in parse_qs(urlparse(self.path).query).items()}
+        if "RPC_Loadfile" in self.path:
+            assert "[R]" in self.path, "brackets must be sent raw, as proven on the real NVR"
+            srv.downloads += 1
+            short = srv.cut > 0
+            srv.cut -= 1
+            return self.reply(200, b"x" * (SIZE - 1 if short else SIZE))
+        if q["action"] == "factory.create": return self.reply(200, b"result=77\r\n")
+        if q["action"] == "findFile": srv.day = q["condition.StartTime"][:10]
+        if q["action"] == "findNextFile":
+            out = []
+            for i, h in enumerate(h for h in range(8, 18) if h not in srv.skip):
+                out += [f"items[{i}].{k}={v}" for k, v in {
+                    "StartTime": f"{srv.day} {h:02d}:00:07", "EndTime": f"{srv.day} {h + 1:02d}:00:07", "Length": SIZE,
+                    "FilePath": f"/mnt/dvr/{srv.day}/{h}[R][0@0][0].cpv", "VideoStream": "Main"}.items()]
+            return self.reply(200, "\r\n".join(["found=9"] + out).encode())
+        self.reply(200, b"OK\r\n")
+
+
+class FakeS3:
+    def __init__(self): self.objects = {}
+
+    def upload_fileobj(self, stream, bucket, key, ExtraArgs):
+        size = 0
+        while part := stream.read(100_000): size += len(part)
+        self.objects[key] = size
+
+    def list_objects_v2(self, Bucket, Prefix):
+        return {"Contents": [{"Key": k, "Size": v} for k, v in self.objects.items() if k.startswith(Prefix)]}
+
+
+class BackupTest(unittest.TestCase):
+    def setUp(self):
+        self.srv = ThreadingHTTPServer(("127.0.0.1", 0), FakeNVR)
+        self.srv.refused = self.srv.downloads = self.srv.cut = 0
+        self.srv.skip = ()
+        threading.Thread(target=self.srv.serve_forever, daemon=True).start()
+        self.s3, self.cfg = FakeS3(), {**backup.DEFAULTS, "RATE_MBPS": "0", "CAMERAS": [1, 12], "S3_BUCKET": "b"}
+
+    def tearDown(self):
+        self.srv.shutdown()
+        self.srv.server_close()
+
+    def run_backup(self, password='p"a=s#s', now=NOW, day=None):
+        nvr = backup.NVR(f"http://127.0.0.1:{self.srv.server_port}", "admin", password)
+        return backup.backup(nvr, self.s3, self.cfg, now, day)
+
+    def test_nine_files_per_camera_per_day_then_nothing_left(self):
+        self.assertEqual(self.run_backup(), [])
+        self.assertEqual(len(self.s3.objects), 9 * 2 * 3)
+        self.assertIn("cam12/2026-12-24/09.00.07-10.00.07.cpv", self.s3.objects)
+        self.assertFalse([k for k in self.s3.objects if "/08." in k or "2026-12-25" in k])
+        self.srv.downloads = 0
+        self.assertEqual(self.run_backup(), [])
+        self.assertEqual(self.srv.downloads, 0)
+
+    def test_cut_off_download_is_retried(self):
+        self.srv.cut = 1
+        self.assertEqual(self.run_backup(), [])
+        self.assertEqual(set(self.s3.objects.values()), {SIZE})
+
+    def test_permanently_short_file_is_reported_and_not_stored(self):
+        self.srv.cut = backup.TRIES
+        problems = self.run_backup()
+        self.assertEqual(len(problems), 1)
+        self.assertEqual(len(self.s3.objects), 53)
+
+    def test_wrong_size_in_s3_is_replaced(self):
+        self.s3.objects["cam01/2026-12-24/09.00.07-10.00.07.cpv"] = 5
+        self.run_backup()
+        self.assertEqual(set(self.s3.objects.values()), {SIZE})
+
+    def test_wrong_password_is_tried_once(self):
+        with self.assertRaises(backup.AuthError): self.run_backup("wrong")
+        self.assertEqual(self.srv.refused, 1)
+
+    def test_missing_hours_reported_once_per_camera(self):
+        self.srv.skip = (12, 13)
+        problems = self.run_backup()
+        self.assertEqual(len(problems), 2)
+        self.assertIn("2:00:0", problems[0])
+
+    def test_manual_day_uploads_only_that_day(self):
+        self.assertEqual(self.run_backup(day=dt.date(2026, 12, 10)), [])
+        self.assertEqual(len(self.s3.objects), 18)
+        self.assertTrue(all("/2026-12-10/" in k for k in self.s3.objects))
+
+    def test_manual_today_skips_hours_still_recording(self):
+        now = dt.datetime(2026, 12, 25, 12, 30)
+        self.assertEqual(self.run_backup(now=now, day=now.date()), [])
+        self.assertEqual(sorted(k[17:19] for k in self.s3.objects if k.startswith("cam01")), ["09", "10", "11"])
+
+    def test_bad_dates_and_cameras_are_refused(self):
+        today = NOW.date()
+        self.assertEqual(backup.parse_day("yesterday", today), dt.date(2026, 12, 24))
+        for bad in ("24-12-2026", "2026-12-26", ""):
+            with self.assertRaises(SystemExit): backup.parse_day(bad, today)
+        self.assertEqual(backup.parse_cameras("3, 2"), [2, 3])
+        for bad in ("a", "0,2", "-1"):
+            with self.assertRaises(SystemExit): backup.parse_cameras(bad)
+
+    def test_config_saved_by_notepad(self):
+        with tempfile.TemporaryDirectory() as d:
+            with open(d + "/.env", "wb") as f:
+                f.write(b"\xef\xbb\xbfCAMERAS=2,3\r\nNVR_URL=http://x\r\nNVR_USER=u\r\nNVR_PASS=a=b #c\r\n")
+            cfg = backup.load_config(d + "/.env")
+        self.assertEqual((cfg["CAMERAS"], cfg["NVR_PASS"]), ([2, 3], "a=b #c"))
+
+    def test_speed_cap(self):
+        class Resp:
+            def read(self, n): return b"x" * n
+        s = backup.Stream(Resp(), 10**9, 8)  # 8 Mbps = 1 MB/s
+        s.read(500_000)
+        self.assertGreaterEqual(backup.time.monotonic() - s.t0, 0.49)
+
+
+class ConvertTest(unittest.TestCase):
+    def test_relabels_frames_and_leaves_video_bytes_alone(self):
+        def frame(tag, end, data):
+            n = 24 + len(data) + 8
+            return tag + b"\xfd\0\0\0" + b"\1\0\0\0" + struct.pack("<I", n) + b"\0" * 8 + data + end + struct.pack("<I", n)
+        index = b"DHII" + struct.pack("<I", 64) + frame(b"CPAV", b"cpav", b"stale")[:56].ljust(56, b"\0")
+        tricky = b"video CPAV cpav bytes"
+        data = index + frame(b"CPAV", b"cpav", tricky) + b"garbage" + frame(b"CPAV", b"cpav", b"two") + b"CPAV cut"
+        self.assertEqual(list(dav_frames(data)), [frame(b"DHAV", b"dhav", tricky), frame(b"DHAV", b"dhav", b"two")])
+
+
+if __name__ == "__main__":
+    unittest.main()

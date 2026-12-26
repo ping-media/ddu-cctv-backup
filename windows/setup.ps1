@@ -1,0 +1,46 @@
+# Run through Setup.bat. Safe to run again.
+param([string]$RegisterFor)
+$ErrorActionPreference = 'Stop'
+$root = Split-Path $PSScriptRoot -Parent
+
+if ($RegisterFor) {   # second, administrator part: create the nightly task
+    try {
+        $action = New-ScheduledTaskAction -Execute "$PSScriptRoot\nightly.bat" -WorkingDirectory $root
+        $trigger = New-ScheduledTaskTrigger -Daily -At '00:15'
+        # S4U: runs even when nobody is signed in, without storing the Windows password
+        $who = New-ScheduledTaskPrincipal -UserId $RegisterFor -LogonType S4U -RunLevel Limited
+        $settings = New-ScheduledTaskSettingsSet -WakeToRun -StartWhenAvailable -AllowStartIfOnBatteries `
+            -DontStopIfGoingOnBatteries -MultipleInstances IgnoreNew -ExecutionTimeLimit (New-TimeSpan -Hours 20)
+        Register-ScheduledTask -TaskName 'CCTV Backup' -Action $action -Trigger $trigger -Principal $who -Settings $settings -Force | Out-Null
+        exit 0
+    } catch { Write-Host $_ -ForegroundColor Red; Read-Host 'Press Enter to close'; exit 1 }
+}
+
+if (-not (Get-Command py -ErrorAction SilentlyContinue)) {
+    Write-Host 'Python is not installed. Run this, then start Setup again:' -ForegroundColor Yellow
+    Write-Host '  winget install Python.Python.3.13'
+    exit 1
+}
+$python = "$root\.venv\Scripts\python.exe"
+if (-not (Test-Path $python)) { & py -3 -m venv "$root\.venv" }
+& $python -m pip install --quiet --disable-pip-version-check 'boto3>=1.35,<2' tzdata
+if ($LASTEXITCODE) { throw 'Could not install the Python packages. Is the internet working?' }
+
+$me = [Security.Principal.WindowsIdentity]::GetCurrent().Name
+if (-not (Test-Path "$root\.env")) {
+    Copy-Item "$root\config.example.env" "$root\.env"
+    Write-Host 'Fill in the settings, save, and close Notepad.'
+    Start-Process notepad "$root\.env" -Wait
+}
+& icacls "$root\.env" /inheritance:r /grant:r "${me}:F" | Out-Null   # passwords: this user only
+if ($LASTEXITCODE) { throw 'Could not protect the .env file' }
+
+Write-Host 'Checking the NVR login and recordings (about 30 seconds)...'
+& $python "$root\backup.py" --config "$root\.env" --list
+if ($LASTEXITCODE) { throw 'The NVR check failed. Fix .env, then run Setup again.' }
+
+Write-Host 'Windows will now ask for permission to create the nightly task.'
+$arguments = "-NoProfile -ExecutionPolicy Bypass -File `"$PSCommandPath`" -RegisterFor `"$me`""
+$p = Start-Process powershell -Verb RunAs -Wait -PassThru -ArgumentList $arguments
+if ($p.ExitCode) { throw 'The nightly task was not created.' }
+Write-Host 'Done. The backup runs every night at 00:15.' -ForegroundColor Green
