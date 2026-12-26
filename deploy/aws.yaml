@@ -20,13 +20,14 @@ Resources:
       BucketEncryption:
         ServerSideEncryptionConfiguration:
           - ServerSideEncryptionByDefault: {SSEAlgorithm: AES256}
-      VersioningConfiguration: {Status: Enabled}  # an overwritten file stays recoverable for 7 days
+      VersioningConfiguration: {Status: Enabled}  # the upload key can overwrite files; the old version stays recoverable
       LifecycleConfiguration:
         Rules:
           - Id: retention
             Status: Enabled
             ExpirationInDays: !Ref RetentionDays
-            NoncurrentVersionExpiration: {NoncurrentDays: 7}
+            # Not RetentionDays: expired files also become noncurrent, so that would double the storage
+            NoncurrentVersionExpiration: {NoncurrentDays: 30}
             AbortIncompleteMultipartUpload: {DaysAfterInitiation: 2}
   Alerts:
     Type: AWS::SNS::Topic
@@ -36,7 +37,7 @@ Resources:
     Type: AWS::IAM::User
     Properties:
       Policies:
-        - PolicyName: upload-only  # cannot view, download or delete footage
+        - PolicyName: upload-only  # cannot view, download or delete; an overwrite is recoverable for 30 days
           PolicyDocument:
             Version: "2012-10-17"
             Statement:

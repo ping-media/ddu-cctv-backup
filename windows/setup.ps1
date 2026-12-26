@@ -21,12 +21,19 @@ if (-not (Get-Command py -ErrorAction SilentlyContinue)) {
     Write-Host '  winget install Python.Python.3.13'
     exit 1
 }
+$me = [Security.Principal.WindowsIdentity]::GetCurrent().Name
+# Folders under C:\ are writable by every account by default. The nightly task runs these files, so allow only
+# this user, Administrators (S-1-5-32-544) and SYSTEM (S-1-5-18), before anything is installed or elevated.
+& icacls $root /inheritance:r /grant:r "${me}:(OI)(CI)F" '*S-1-5-32-544:(OI)(CI)F' '*S-1-5-18:(OI)(CI)F' /Q | Out-Null
+if ($LASTEXITCODE) { throw "Could not protect the folder $root" }
+& icacls "$root\*" /reset /T /Q | Out-Null
+if ($LASTEXITCODE) { throw "Could not protect the files in $root" }
+
 $python = "$root\.venv\Scripts\python.exe"
 if (-not (Test-Path $python)) { & py -3 -m venv "$root\.venv" }
 & $python -m pip install --quiet --disable-pip-version-check 'boto3>=1.35,<2' tzdata
 if ($LASTEXITCODE) { throw 'Could not install the Python packages. Is the internet working?' }
 
-$me = [Security.Principal.WindowsIdentity]::GetCurrent().Name
 if (-not (Test-Path "$root\.env")) {
     Copy-Item "$root\config.example.env" "$root\.env"
     Write-Host 'Fill in the settings, save, and close Notepad.'
