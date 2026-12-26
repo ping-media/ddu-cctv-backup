@@ -5,7 +5,8 @@ $root = Split-Path $PSScriptRoot -Parent
 
 if ($RegisterFor) {   # second, administrator part: create the nightly task
     try {
-        $action = New-ScheduledTaskAction -Execute "$PSScriptRoot\nightly.bat" -WorkingDirectory $root
+        $action = New-ScheduledTaskAction -Execute "$env:SystemRoot\System32\cmd.exe" `
+            -Argument "/d /c `"`"$PSScriptRoot\nightly.bat`"`"" -WorkingDirectory $root
         $trigger = New-ScheduledTaskTrigger -Daily -At '00:15'
         # S4U: runs even when nobody is signed in, without storing the Windows password
         $who = New-ScheduledTaskPrincipal -UserId $RegisterFor -LogonType S4U -RunLevel Limited
@@ -16,13 +17,18 @@ if ($RegisterFor) {   # second, administrator part: create the nightly task
     } catch { Write-Host $_ -ForegroundColor Red; Read-Host 'Press Enter to close'; exit 1 }
 }
 
+if (-not $root.StartsWith("$env:USERPROFILE\", [StringComparison]::OrdinalIgnoreCase)) {
+    # Elsewhere, other accounts could have planted files before the folder is locked below
+    Write-Host "Move this folder into $env:USERPROFILE (for example $env:USERPROFILE\cctv-backup) and run Setup there." -ForegroundColor Yellow
+    exit 1
+}
 if (-not (Get-Command py -ErrorAction SilentlyContinue)) {
     Write-Host 'Python is not installed. Run this, then start Setup again:' -ForegroundColor Yellow
     Write-Host '  winget install Python.Python.3.13'
     exit 1
 }
 $me = [Security.Principal.WindowsIdentity]::GetCurrent().Name
-# Folders under C:\ are writable by every account by default. The nightly task runs these files, so allow only
+# The nightly task runs these files and .env holds passwords, so allow only
 # this user, Administrators (S-1-5-32-544) and SYSTEM (S-1-5-18), before anything is installed or elevated.
 & icacls $root /inheritance:r /grant:r "${me}:(OI)(CI)F" '*S-1-5-32-544:(OI)(CI)F' '*S-1-5-18:(OI)(CI)F' /Q | Out-Null
 if ($LASTEXITCODE) { throw "Could not protect the folder $root" }
@@ -30,7 +36,8 @@ if ($LASTEXITCODE) { throw "Could not protect the folder $root" }
 if ($LASTEXITCODE) { throw "Could not protect the files in $root" }
 
 $python = "$root\.venv\Scripts\python.exe"
-if (-not (Test-Path $python)) { & py -3 -m venv "$root\.venv" }
+& py -3 -m venv --clear "$root\.venv"   # always rebuilt: never run a Python that was already lying here
+if ($LASTEXITCODE) { throw 'Could not create the Python environment. Is a backup running?' }
 & $python -m pip install --quiet --disable-pip-version-check 'boto3>=1.35,<2' tzdata
 if ($LASTEXITCODE) { throw 'Could not install the Python packages. Is the internet working?' }
 

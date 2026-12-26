@@ -10,7 +10,8 @@ Files are stored as `cam01/2026-12-24/09.00.00-10.00.00.cpv`.
 
 No VPS, VPN or Docker needed.
 
-1. Copy this whole folder, including the hidden `.env`, to `C:\cctv-backup`. If you used a USB drive, delete
+1. Copy this whole folder, including the hidden `.env`, to your own user folder on the laptop,
+   `C:\Users\<your name>\cctv-backup`; Setup refuses other places, where other accounts could change it. If you used a USB drive, delete
    the copy on it afterwards: `.env` holds passwords.
 2. Install Python: open Command Prompt and run `winget install Python.Python.3.13`
 3. Double-click `windows\Setup.bat`. It installs what is needed, checks the NVR, and creates the nightly task.
