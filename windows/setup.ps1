@@ -11,7 +11,7 @@ if ($RegisterFor) {   # second, administrator part: create the nightly task
         # S4U: runs even when nobody is signed in, without storing the Windows password
         $who = New-ScheduledTaskPrincipal -UserId $RegisterFor -LogonType S4U -RunLevel Limited
         $settings = New-ScheduledTaskSettingsSet -WakeToRun -StartWhenAvailable -AllowStartIfOnBatteries `
-            -DontStopIfGoingOnBatteries -MultipleInstances IgnoreNew -ExecutionTimeLimit (New-TimeSpan -Hours 20)
+            -DontStopIfGoingOnBatteries -MultipleInstances IgnoreNew -ExecutionTimeLimit (New-TimeSpan -Days 3)
         Register-ScheduledTask -TaskName 'CCTV Backup' -Action $action -Trigger $trigger -Principal $who -Settings $settings -Force | Out-Null
         exit 0
     } catch { Write-Host $_ -ForegroundColor Red; Read-Host 'Press Enter to close'; exit 1 }

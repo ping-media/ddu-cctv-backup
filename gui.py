@@ -11,7 +11,7 @@ from tkinter import messagebox, ttk
 import backup
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-CONFIG, STATUS, LOG = (os.path.join(HERE, n) for n in (".env", "status.json", "backup.log"))
+CONFIG, STATUS, LOG, QUEUE = (os.path.join(HERE, n) for n in (".env", "status.json", "backup.log", "queue"))
 DAYS = 7
 HIDDEN = {"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt" else {}
 
@@ -51,12 +51,12 @@ def describe(s):
     if state == "stopping":
         return "Stopping...", "This can take up to a minute.", 0
     if state != "running":
-        return "Checking the recorder and Backblaze", s.get("checking", "").capitalize(), 0
+        return "Checking the recorder and Backblaze", s.get("checking", "").capitalize() or s.get("job", ""), 0
     up, down = s.get("upload"), s.get("download")
     done = s["file"] - 1 + (up["done"] / up["size"] if up else 0)
     lines = [f"{verb} {nice(x['name'])}: {x['done'] / 1e6:.0f} of {x['size'] / 1e6:.0f} MB, {x['mbps']:.0f} Mbps"
              for verb, x in (("Uploading", up), ("Getting from recorder", down)) if x]
-    return f"Uploading file {s['file']} of {s['files']}", "\n".join(lines or ["Converting to MP4"]), 100 * done / s["files"]
+    return f"Uploading file {s['file']} of {s['files']}", "\n".join(([s["job"].capitalize()] if s.get("job") else []) + (lines or ["Converting to MP4"])), 100 * done / s["files"]
 
 
 def count_files(keys):
@@ -103,6 +103,7 @@ class App:
     def __init__(self, root):
         self.root, self.cfg = root, backup.load_config(CONFIG)
         self.process, self.started, self.log_seen, self.results, self.was_alive = None, 0, None, queue.Queue(), False
+        self.waiting, self.kicked = [], None
         root.title("CCTV Backup")
         root.minsize(760, 640)
         page = ttk.Frame(root, padding=14)
@@ -145,6 +146,12 @@ class App:
         ttk.Button(row, text="All", width=5, command=lambda: self.tick(True)).pack(side="left", padx=(8, 2))
         ttk.Button(row, text="None", width=5, command=lambda: self.tick(False)).pack(side="left")
 
+        self.queue_box = ttk.Frame(box)
+        ttk.Label(self.queue_box, text="Waiting").pack(side="left", anchor="n", padx=(0, 8))
+        self.queue_list = tk.Listbox(self.queue_box, height=3, exportselection=False)
+        self.queue_list.pack(side="left", fill="x", expand=True)
+        ttk.Button(self.queue_box, text="Remove", command=self.remove_waiting).pack(side="left", anchor="n", padx=(8, 0))
+
         box = ttk.LabelFrame(page, text=f"In Backblaze, last {DAYS} days", padding=10)
         box.grid(sticky="ew")
         box.columnconfigure(0, weight=1)
@@ -171,6 +178,36 @@ class App:
         self.refresh()
         self.tick_clock()
 
+    def start_worker(self):
+        self.started = time.time()
+        with open(LOG, "ab") as log:
+            self.process = subprocess.Popen(
+                [sys.executable.replace("pythonw.exe", "python.exe"), os.path.join(HERE, "backup.py"), "--config", CONFIG,
+                 "--status", STATUS, "--queue", QUEUE],
+                cwd=HERE, stdin=subprocess.DEVNULL, stdout=log, stderr=log, env={**os.environ, "PYTHONUTF8": "1"}, **HIDDEN)
+
+    def remove_waiting(self):
+        for i in self.queue_list.curselection():
+            backup.remove(self.waiting[i][0])
+        self.show()
+
+    def show_waiting(self, s, busy):
+        jobs = backup.jobs(QUEUE)
+        if jobs != self.waiting:
+            self.waiting = jobs
+            self.queue_list.delete(0, "end")
+            for _, day, cams in jobs:
+                self.queue_list.insert("end", f"{day:%d %b %Y}, cameras {', '.join(map(str, cams))}")
+        if jobs:
+            self.queue_box.pack(fill="x", pady=(8, 0))
+        else:
+            self.queue_box.pack_forget()
+        # Added in the very moment the last run was ending: start it, but only once per ended run,
+        # and not after problems: a wrong password must not be tried again and again
+        if jobs and not busy and s["state"] == "complete" and self.kicked != s["updated"]:
+            self.kicked = s["updated"]
+            self.start_worker()
+
     def tick(self, on):
         for v in self.cameras.values():
             v.set(on)
@@ -180,19 +217,18 @@ class App:
             day = backup.parse_day(self.date.get().strip(), dt.date.today())
         except SystemExit as e:
             return messagebox.showerror("CCTV Backup", str(e))
-        cams = [str(c) for c, v in self.cameras.items() if v.get()]
+        cams = [c for c, v in self.cameras.items() if v.get()]
         if not cams:
             return messagebox.showerror("CCTV Backup", "Choose at least one camera.")
-        self.started = time.time()
-        with open(LOG, "ab") as log:
-            self.process = subprocess.Popen(
-                [sys.executable.replace("pythonw.exe", "python.exe"), os.path.join(HERE, "backup.py"), "--config", CONFIG,
-                 "--status", STATUS, "--date", str(day), "--cameras", ",".join(cams)],
-                cwd=HERE, stdin=subprocess.DEVNULL, stdout=log, stderr=log, env={**os.environ, "PYTHONUTF8": "1"}, **HIDDEN)
+        backup.add_job(QUEUE, day, cams)
+        if not read_status()["alive"] and (self.process is None or self.process.poll() is not None):
+            self.start_worker()  # otherwise the running backup takes it when it gets there
         self.show()
 
     def stop(self):
-        if messagebox.askyesno("CCTV Backup", "Stop the upload? You can continue it later; finished files are kept."):
+        if messagebox.askyesno("CCTV Backup", "Stop the upload and clear the waiting list? Finished files are kept."):
+            for path, _, _ in backup.jobs(QUEUE):
+                backup.remove(path)
             open(STATUS + ".stop", "w").close()
 
     def refresh(self):
@@ -237,7 +273,8 @@ class App:
                 headline, detail, percent = "The upload did not start", (tail(LOG).strip().splitlines() or [""])[-1], 0
         self.headline["text"], self.detail["text"], self.bar["value"] = headline, detail, percent
         busy = s["alive"] or starting
-        self.start_button.state(["disabled" if busy else "!disabled"])
+        self.start_button["text"] = "Add to queue" if busy else "Start upload"
+        self.show_waiting(s, busy)
         self.stop_button.state(["!disabled" if s["alive"] and s["state"] != "stopping" else "disabled"])
         if self.was_alive and not s["alive"]:
             self.refresh()

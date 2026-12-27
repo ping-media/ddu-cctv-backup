@@ -1,5 +1,5 @@
 """Run: python3 test_backup.py   (standard library only; uses a fake NVR and a fake S3)"""
-import datetime as dt, hashlib, os, re, shutil, struct, tempfile, threading, unittest
+import datetime as dt, hashlib, json, os, re, shutil, struct, tempfile, threading, unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from unittest import mock
 from urllib.parse import parse_qs, urlparse
@@ -184,6 +184,59 @@ class BackupTest(unittest.TestCase):
     def test_only_a_backblaze_endpoint_is_accepted(self):
         for bad in ("", "s3.ap-south-1.amazonaws.com", "https://evil.com/s3.x.backblazeb2.com", "s3.x.backblazeb2.com.evil.com"):
             with self.assertRaises(SystemExit): backup.storage({"B2_ENDPOINT": bad, "B2_KEY_ID": "k", "B2_APPLICATION_KEY": "a", "B2_BUCKET": "b"})
+
+    def test_queue_runs_in_order_and_takes_late_additions(self):
+        with tempfile.TemporaryDirectory() as d:
+            q, day = d + "/queue", dt.date(2026, 12, 25)
+            self.assertEqual(list(backup.work([], q)), [])
+            backup.add_job(q, day, [18])
+            backup.add_job(q, day, [2, 3])
+            open(q + "/0.json", "w").close()  # damaged: skipped, and must not block the others
+            got = []
+            for job in backup.work([(None, [9])], q):
+                got.append(job)
+                if len(got) == 2: backup.add_job(q, day, [4])
+            self.assertEqual(got, [(None, [9]), (day, [18]), (day, [2, 3]), (day, [4])])
+            self.assertEqual(backup.jobs(q), [])
+
+    def run_main(self, d, *options, password='p"a=s#s'):
+        with open(d + "/.env", "w") as f:
+            f.write(f"CAMERAS=1,12\nNVR_URL=http://127.0.0.1:{self.srv.server_port}\nNVR_USER=admin\nNVR_PASS={password}\n"
+                    f"B2_BUCKET=b\nRATE_MBPS=0\nWORK_DIR={self.cfg['WORK_DIR']}\n")
+        argv = ["backup.py", "--config", d + "/.env", "--status", d + "/status.json", "--queue", d + "/queue", *options]
+        with mock.patch("sys.argv", argv), mock.patch("backup.storage", return_value=self.s3), \
+             mock.patch("backup.subprocess.run"), mock.patch("backup.report_status"):
+            try:
+                backup.main()
+            except SystemExit as e:
+                self.assertEqual(e.code, 1)
+        with open(d + "/status.json") as f:
+            return json.load(f)["state"]
+
+    def test_whole_program_with_queue(self):
+        with tempfile.TemporaryDirectory() as d:
+            backup.add_job(d + "/queue", dt.date(2026, 12, 10), [1])
+            backup.add_job(d + "/queue", dt.date(2026, 12, 11), [12])
+            self.assertEqual(self.run_main(d), "complete")
+            self.assertEqual({k[:16] for k in self.s3.objects}, {"cam01/2026-12-10", "cam12/2026-12-11"})
+            backup.add_job(d + "/queue", dt.date(2026, 12, 12), [1])
+            self.assertEqual(self.run_main(d, "--nightly"), "complete")  # 3 days x 2 cameras, then the queue
+            self.assertEqual(len(self.s3.objects), 9 * (2 + 3 * 2 + 1))
+
+    def test_wrong_password_is_tried_once_for_the_whole_queue(self):
+        with tempfile.TemporaryDirectory() as d:
+            for n in (10, 11, 12): backup.add_job(d + "/queue", dt.date(2026, 12, n), [1])
+            self.assertEqual(self.run_main(d, password="wrong"), "problems")
+            self.assertEqual(self.srv.refused, 1)
+
+    def test_scheduled_run_waits_for_its_turn(self):
+        with tempfile.NamedTemporaryFile() as f, mock.patch("backup.LOCK_WAIT", 0.05):
+            first = backup.lock_or_exit(f.name)
+            with self.assertRaises(SystemExit): backup.lock_or_exit(f.name)
+            threading.Timer(0.3, first.close).start()
+            t = backup.time.monotonic()
+            backup.lock_or_exit(f.name, wait=True).close()
+            self.assertGreater(backup.time.monotonic() - t, 0.2)
 
     def test_config_saved_by_notepad(self):
         with tempfile.TemporaryDirectory() as d:

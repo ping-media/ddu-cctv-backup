@@ -28,6 +28,8 @@ No VPS, VPN or Docker needed.
 **Everyday use:** open **CCTV Backup** on the desktop. It shows the progress of the current upload, including the nightly
 one, what is in Backblaze for the last 7 days, and the log. To upload by hand, pick a date and cameras and press Start upload.
 Files already in Backblaze are skipped; for today, only finished hours are uploaded. Closing the window does not stop an upload.
+While one upload runs, Add to queue lines up more; they run one after another. If the nightly backup is due meanwhile, it
+waits for its turn.
 
 If the laptop was off at 00:15, the backup starts when it is next on, and may then use up to 40 Mbps in office hours.
 
@@ -37,10 +39,19 @@ If the laptop was off at 00:15, the backup starts when it is next on, and may th
    payment method: only the first 10 GB is free.
 2. Create a **private** bucket. Its page shows the **Endpoint**, like `s3.eu-central-003.backblazeb2.com`.
 3. Bucket > Lifecycle Settings > Use custom lifecycle rules, File Path empty: `daysFromUploadingToHiding` 180 and
-   `daysFromHidingToDeleting` 1. This removes recordings after 6 months.
-4. Create two application keys (not the master key), each limited to this bucket, with "Allow List All Bucket Names":
-   - **Read and Write** for the office computer. Put it in `.env`. It can also delete files, so keep it only there.
-   - **Read Only** for the web viewer.
+   `daysFromHidingToDeleting` 30. Recordings disappear after 6 months, and anything overwritten or hidden by mistake can
+   be recovered for 30 days (those extra 30 days of storage add about 1/6 to the cost).
+4. Create two application keys, each limited to this bucket (never use the master key in the settings):
+   - **Office computer:** can list and upload, but not view or delete. The website's "Read and Write" type can also
+     delete for good, so create this one with the [B2 command-line tool](https://www.backblaze.com/docs/cloud-storage-command-line-tools),
+     signed in with the master key:
+
+         b2 account authorize
+         b2 key create --bucket YOUR-BUCKET cctv-uploader listBuckets,listFiles,writeFiles
+         b2 account clear
+
+     It prints the keyID and applicationKey for `.env`.
+   - **Web viewer:** type **Read Only**, made on the website, with "Allow List All Bucket Names".
 
 The numbered steps below are for running it on a VPS instead of the laptop.
 

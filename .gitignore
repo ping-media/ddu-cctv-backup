@@ -8,5 +8,6 @@ __pycache__/
 .vercel/
 backup.log
 status.json*
+queue/
 *.lock
 local-recordings/

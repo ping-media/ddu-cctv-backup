@@ -6,6 +6,8 @@ backup.py --date 2026-12-24 [--cameras 2,3]
                      back up one day by hand; --date also takes "today" or "yesterday"
 backup.py --list     show what would be backed up; does not touch Backblaze
 backup.py --probe    download one full recording, discard it, report size and speed
+backup.py --queue DIR            upload what is waiting in DIR, one after another, until it is empty
+backup.py --queue DIR --nightly  wait for a running backup to end, back up the last DAYS_BACK days, then do DIR
 Add --status FILE to keep FILE updated with the progress; creating FILE.stop then stops the run (used by gui.py).
 """
 import argparse, datetime as dt, getpass, hashlib, http.client, json, os, re, shutil, ssl, subprocess, sys, tempfile, threading, time
@@ -27,6 +29,7 @@ DEFAULTS = {"TIMEZONE": "Asia/Kolkata", "START": "09:00", "END": "18:00", "DAYS_
             "RATE_MBPS": "40"}
 TRIES = 3
 RETRY_WAIT = 30  # seconds
+LOCK_WAIT = 10
 EDGE = dt.timedelta(seconds=60)  # files start up to ~7 s late; ignore slivers of the hour before/after
 MAX_GAP = dt.timedelta(minutes=10)
 
@@ -102,18 +105,58 @@ def parse_day(text, today):
     return day
 
 
-def lock_or_exit(path):
-    """Only one backup at a time. Keep the returned file open; the lock ends with the process."""
+def lock_or_exit(path, wait=False):
+    """Only one backup at a time; with wait, take turns instead of giving up. Keep the returned file open; the lock ends with the process."""
     f = open(path) if fcntl else open(path + ".lock", "a")
-    try:
-        if fcntl:
-            fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        else:
-            f.seek(0)
-            msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
-    except OSError:
-        sys.exit("Another backup is still running")
-    return f
+    told = False
+    while True:
+        try:
+            if fcntl:
+                fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            else:
+                f.seek(0)
+                msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
+            return f
+        except OSError:
+            if not wait:
+                sys.exit("Another backup is still running")
+        if not told:
+            log("scheduled backup is waiting for the current upload to finish")
+            told = True
+        time.sleep(LOCK_WAIT)
+
+
+def add_job(folder, day, cams):
+    """Queue one upload: a small file each, so the window and a running backup never overwrite each other's changes."""
+    os.makedirs(folder, exist_ok=True)
+    path = os.path.join(folder, f"{time.time_ns()}.json")
+    with open(path + ".tmp", "w") as f:
+        json.dump({"date": str(day), "cameras": cams}, f)
+    os.rename(path + ".tmp", path)
+
+
+def jobs(folder):
+    """Waiting uploads, oldest first: [(path, day, cameras)]. Unreadable ones are left out."""
+    found = []
+    for name in sorted(os.listdir(folder)) if os.path.isdir(folder) else []:
+        if name.endswith(".json"):
+            path = os.path.join(folder, name)
+            try:
+                with open(path) as f:
+                    j = json.load(f)
+                found.append((path, dt.date.fromisoformat(j["date"]), [int(c) for c in j["cameras"]]))
+            except (OSError, ValueError, KeyError, TypeError):
+                pass
+    return found
+
+
+def work(first, folder):
+    """Yield (day, cameras) to upload: `first`, then whatever is waiting, including what is added meanwhile."""
+    yield from first
+    while folder and (waiting := jobs(folder)):
+        path, day, cams = waiting[0]
+        os.remove(path)
+        yield day, cams
 
 
 def load_config(path):
@@ -453,10 +496,12 @@ def main():
     ap.add_argument("--list", action="store_true")
     ap.add_argument("--probe", action="store_true")
     ap.add_argument("--status")
+    ap.add_argument("--queue")
+    ap.add_argument("--nightly", action="store_true")
     args = ap.parse_args()
     cfg = load_config(args.config)
-    now = dt.datetime.now(ZoneInfo(cfg["TIMEZONE"])).replace(tzinfo=None)
-    day = parse_day(args.date, now.date()) if args.date else None
+    clock = lambda: dt.datetime.now(ZoneInfo(cfg["TIMEZONE"])).replace(tzinfo=None)
+    day = parse_day(args.date, clock().date()) if args.date else None
     if args.cameras:
         cfg["CAMERAS"] = parse_cameras(args.cameras) or sys.exit("No cameras given")
     password = cfg.get("NVR_PASS") or (getpass.getpass("NVR password: ") if sys.stdin.isatty() else "")
@@ -466,7 +511,7 @@ def main():
 
     if args.list or args.probe:
         try:
-            return show(nvr, cfg, now.date(), day, args.probe)
+            return show(nvr, cfg, clock().date(), day, args.probe)
         except (AuthError, OSError, RuntimeError) as e:
             sys.exit(f"FAILED: {e}")
 
@@ -475,32 +520,42 @@ def main():
         subprocess.run([convert.ffmpeg(), "-version"], stdin=subprocess.DEVNULL, capture_output=True, check=True)
     except (OSError, subprocess.CalledProcessError):
         sys.exit("ffmpeg is missing. On Windows run Setup.bat again; elsewhere install ffmpeg")
-    lock = lock_or_exit(args.config)  # noqa: F841 - held until exit
+    lock = lock_or_exit(args.config, wait=args.nightly)  # noqa: F841 - held until exit
     if args.status:
         report_status(args.status)
-    log(f"backup started ({day or 'last ' + cfg['DAYS_BACK'] + ' days'}, cameras {','.join(map(str, cfg['CAMERAS']))})")
     if not fcntl:
         ctypes.windll.kernel32.SetThreadExecutionState(0x80000001)  # no idle sleep while uploading
 
+    total = 0
+    first = [] if args.queue and not args.nightly else [(day, cfg["CAMERAS"])]
     try:
-        retry("connect to NVR", lambda: nvr.text("/cgi-bin/global.cgi?action=getCurrentTime"))
-        problems = backup(nvr, s3, cfg, now, day)
-    except Exception as e:
-        problems = [f"Backup stopped: {e}"]
+        for day, cams in work(first, args.queue):
+            name = f"{day or 'last ' + cfg['DAYS_BACK'] + ' days'}, cameras {', '.join(map(str, cams))}"
+            log(f"backup started ({name})")
+            STATUS.update(state="checking", job=name, checking="")
+            refused = False
+            try:
+                retry("connect to NVR", lambda: nvr.text("/cgi-bin/global.cgi?action=getCurrentTime"))
+                problems = backup(nvr, s3, {**cfg, "CAMERAS": cams}, clock(), day)
+            except Exception as e:
+                problems = [f"Backup stopped: {e}"]
+                refused = isinstance(e, AuthError)
+            for p in problems:
+                log(f"PROBLEM {p}")
+            if not problems:
+                log("backup complete")
+            total += len(problems)
+            if refused:
+                break  # trying the next one with the same password could lock the NVR account
     except Stopped:
         STATUS["state"] = "stopped"
-        if args.status:
-            write_status(args.status)
         log("stopped by the user; the next run continues from here")
-        sys.exit(1)
-    STATUS.update(state="problems" if problems else "complete", problems=len(problems))
+    else:
+        STATUS.update(state="problems" if total else "complete", problems=total)
     if args.status:
         write_status(args.status)
-    if not problems:
-        return log("backup complete")
-    for p in problems:
-        log(f"PROBLEM {p}")
-    sys.exit(1)
+    if STATUS["state"] != "complete":
+        sys.exit(1)
 
 
 if __name__ == "__main__":
