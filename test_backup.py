@@ -1,15 +1,26 @@
 """Run: python3 test_backup.py   (standard library only; uses a fake NVR and a fake S3)"""
-import datetime as dt, hashlib, re, struct, tempfile, threading, unittest
+import datetime as dt, hashlib, os, re, shutil, struct, tempfile, threading, unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from unittest import mock
 from urllib.parse import parse_qs, urlparse
 
 import backup
 from convert import dav_frames
 
+try:
+    import gui
+except ImportError:  # this Python has no tkinter
+    gui = None
+
 backup.RETRY_WAIT = 0
 backup.log = lambda msg: None
 NOW = dt.datetime(2026, 12, 25, 0, 15)
 SIZE = 300_000
+
+
+def fake_convert(src, out):
+    shutil.copyfile(src, out)
+    return 3600.0
 
 
 class FakeNVR(BaseHTTPRequestHandler):
@@ -71,9 +82,15 @@ class BackupTest(unittest.TestCase):
         self.srv.refused = self.srv.downloads = self.srv.cut = 0
         self.srv.skip = ()
         threading.Thread(target=self.srv.serve_forever, daemon=True).start()
-        self.s3, self.cfg = FakeS3(), {**backup.DEFAULTS, "RATE_MBPS": "0", "CAMERAS": [1, 12], "S3_BUCKET": "b"}
+        self.s3, self.cfg = FakeS3(), {**backup.DEFAULTS, "RATE_MBPS": "0", "CAMERAS": [1, 12], "B2_BUCKET": "b",
+                                       "WORK_DIR": tempfile.mkdtemp()}
+        patch = mock.patch("backup.convert.convert", side_effect=fake_convert)
+        self.convert = patch.start()
+        self.addCleanup(patch.stop)
 
     def tearDown(self):
+        self.assertEqual(os.listdir(self.cfg["WORK_DIR"]), [], "no video may stay on the laptop")
+        os.rmdir(self.cfg["WORK_DIR"])
         self.srv.shutdown()
         self.srv.server_close()
 
@@ -84,7 +101,7 @@ class BackupTest(unittest.TestCase):
     def test_nine_files_per_camera_per_day_then_nothing_left(self):
         self.assertEqual(self.run_backup(), [])
         self.assertEqual(len(self.s3.objects), 9 * 2 * 3)
-        self.assertIn("cam12/2026-12-24/09.00.07-10.00.07.cpv", self.s3.objects)
+        self.assertIn("cam12/2026-12-24/09.00.07-10.00.07.mp4", self.s3.objects)
         self.assertFalse([k for k in self.s3.objects if "/08." in k or "2026-12-25" in k])
         self.srv.downloads = 0
         self.assertEqual(self.run_backup(), [])
@@ -101,10 +118,39 @@ class BackupTest(unittest.TestCase):
         self.assertEqual(len(problems), 1)
         self.assertEqual(len(self.s3.objects), 53)
 
-    def test_wrong_size_in_s3_is_replaced(self):
-        self.s3.objects["cam01/2026-12-24/09.00.07-10.00.07.cpv"] = 5
-        self.run_backup()
-        self.assertEqual(set(self.s3.objects.values()), {SIZE})
+    def test_old_cpv_in_s3_is_uploaded_again_as_mp4(self):
+        self.s3.objects["cam01/2026-12-24/09.00.07-10.00.07.cpv"] = SIZE
+        self.assertEqual(self.run_backup(), [])
+        self.assertIn("cam01/2026-12-24/09.00.07-10.00.07.mp4", self.s3.objects)
+
+    def test_failed_conversion_stores_the_original(self):
+        self.convert.side_effect = RuntimeError("conversion failed")
+        day = dt.date(2026, 12, 24)
+        self.assertEqual(len(self.run_backup(day=day)), 18)
+        self.assertEqual((len(self.s3.objects), {k[-4:] for k in self.s3.objects}), (18, {".cpv"}))
+        self.convert.side_effect = fake_convert  # next night: converts and stores the .mp4
+        self.assertEqual(self.run_backup(day=day), [])
+        self.assertEqual(len(self.s3.objects), 36)
+
+    def test_short_video_is_stored_and_reported(self):
+        self.convert.side_effect = lambda src, out: fake_convert(src, out) - 600
+        self.assertEqual(len(self.run_backup(day=dt.date(2026, 12, 24))), 18)
+        self.assertEqual(len(self.s3.objects), 18)
+
+    def test_failed_upload_is_retried_then_reported(self):
+        real, calls = self.s3.upload_fileobj, []
+        def flaky(stream, bucket, key, ExtraArgs):
+            calls.append(key)
+            if "/09." in key: raise OSError("internet down")
+            real(stream, bucket, key, ExtraArgs)
+        self.s3.upload_fileobj = flaky
+        self.assertEqual(len(self.run_backup(day=dt.date(2026, 12, 24))), 2)
+        self.assertEqual((len(self.s3.objects), len(calls)), (16, 16 + 2 * backup.TRIES))
+
+    def test_leftovers_of_a_killed_run_are_removed(self):
+        os.mkdir(self.cfg["WORK_DIR"] + "/cctv-backup-work")
+        open(self.cfg["WORK_DIR"] + "/cctv-backup-work/old.cpv", "w").close()
+        self.assertEqual(self.run_backup(), [])
 
     def test_wrong_password_is_tried_once(self):
         with self.assertRaises(backup.AuthError): self.run_backup("wrong")
@@ -135,6 +181,10 @@ class BackupTest(unittest.TestCase):
         for bad in ("a", "0,2", "-1"):
             with self.assertRaises(SystemExit): backup.parse_cameras(bad)
 
+    def test_only_a_backblaze_endpoint_is_accepted(self):
+        for bad in ("", "s3.ap-south-1.amazonaws.com", "https://evil.com/s3.x.backblazeb2.com", "s3.x.backblazeb2.com.evil.com"):
+            with self.assertRaises(SystemExit): backup.storage({"B2_ENDPOINT": bad, "B2_KEY_ID": "k", "B2_APPLICATION_KEY": "a", "B2_BUCKET": "b"})
+
     def test_config_saved_by_notepad(self):
         with tempfile.TemporaryDirectory() as d:
             with open(d + "/.env", "wb") as f:
@@ -142,12 +192,47 @@ class BackupTest(unittest.TestCase):
             cfg = backup.load_config(d + "/.env")
         self.assertEqual((cfg["CAMERAS"], cfg["NVR_PASS"]), ([2, 3], "a=b #c"))
 
+    def test_stop_ends_quickly_and_leaves_nothing_behind(self):
+        self.addCleanup(backup.STOP.clear)
+        real = self.s3.upload_fileobj
+        def stop_during_third(stream, bucket, key, ExtraArgs):
+            if len(self.s3.objects) == 2: backup.STOP.set()
+            real(stream, bucket, key, ExtraArgs)
+        self.s3.upload_fileobj = stop_during_third
+        with self.assertRaises(backup.Stopped): self.run_backup()
+        self.assertEqual(len(self.s3.objects), 2)
+
     def test_speed_cap(self):
         class Resp:
             def read(self, n): return b"x" * n
         s = backup.Stream(Resp(), 10**9, 8)  # 8 Mbps = 1 MB/s
         s.read(500_000)
         self.assertGreaterEqual(backup.time.monotonic() - s.t0, 0.49)
+
+
+@unittest.skipUnless(gui, "needs tkinter")
+class GuiTest(unittest.TestCase):
+    def test_status_texts(self):
+        up = {"name": "cam18/2026-12-26/09.00.08-10.00.08.mp4", "done": 50e6, "size": 100e6, "mbps": 22}
+        s = {"state": "running", "alive": True, "updated": 0, "file": 3, "files": 10, "upload": up, "download": None}
+        self.assertEqual(gui.describe(s), ("Uploading file 3 of 10", "Uploading Camera 18, 26 Dec, 09:00: 50 of 100 MB, 22 Mbps", 25.0))
+        self.assertEqual(gui.describe({**s, "alive": False})[0], "Interrupted")
+        for state in ("none", "starting", "checking", "stopping", "stopped", "complete"):
+            self.assertTrue(gui.describe({"state": state, "alive": True, "updated": 0})[0])
+
+    def test_status_file_goes_quiet(self):
+        with tempfile.TemporaryDirectory() as d:
+            self.assertEqual(gui.read_status(d + "/s.json")["state"], "none")
+            with mock.patch.dict(backup.STATUS, {"state": "running", "file": 1, "files": 1}):
+                backup.write_status(d + "/s.json")
+            self.assertTrue(gui.read_status(d + "/s.json")["alive"])
+            self.assertFalse(gui.read_status(d + "/s.json", now=backup.time.time() + 20)["alive"])
+
+    def test_s3_table_counts_each_hour_once(self):
+        a, b = "cam02/2026-12-25/09.00.00-10.00.00", "cam02/2026-12-25/10.00.00-11.00.00"
+        counts = gui.count_files([a + ".cpv", a + ".mp4", b + ".cpv", "other/file"])
+        self.assertEqual(counts, {(2, "2026-12-25"): (1, 1)})
+        self.assertEqual([gui.cell(c, 9) for c in ((9, 0), (1, 1), (0, 0))], ["OK", "1 of 9 (1 old)", "-"])
 
 
 class ConvertTest(unittest.TestCase):

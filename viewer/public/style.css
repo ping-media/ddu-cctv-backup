@@ -1,0 +1,41 @@
+:root {
+  color-scheme: light dark;
+  --bg: light-dark(#f4f5f3, #141716);
+  --panel: light-dark(#fff, #1e2321);
+  --text: light-dark(#1b211e, #e6eae7);
+  --muted: light-dark(#5b655f, #9aa59f);
+  --line: light-dark(#cfd5d1, #37403b);
+  --accent: light-dark(#0b6b4f, #57c79f);
+  --on-accent: light-dark(#fff, #0c1a14);
+  --error: light-dark(#a92a1c, #ff9b8c);
+}
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+body { margin: 0; background: var(--bg); color: var(--text); font: 16px/1.5 system-ui, sans-serif; }
+h1 { font-size: 1.25rem; margin: 0; }
+button, input, select, .button {
+  min-height: 44px; padding: 0 14px; font: inherit; color: inherit;
+  background: var(--panel); border: 1px solid var(--line); border-radius: 6px;
+}
+button, .button { cursor: pointer; }
+.button { display: inline-flex; align-items: center; text-decoration: none; }
+button:hover:not(:disabled), .button:hover { border-color: var(--accent); }
+:focus-visible { outline: 3px solid var(--accent); outline-offset: 2px; }
+button:disabled { opacity: .4; cursor: default; }
+.primary, [aria-pressed=true] { background: var(--accent); border-color: var(--accent); color: var(--on-accent); }
+
+#login { max-width: 340px; margin: 18vh auto 0; padding: 0 20px; display: grid; gap: 10px; }
+#login h1 { margin-bottom: 10px; }
+.error { color: var(--error); margin: 0; min-height: 1.5em; }
+
+#app { max-width: 1100px; margin: 0 auto; padding: 16px 20px 40px; display: grid; gap: 16px; }
+header, .bar { display: flex; justify-content: space-between; align-items: center; gap: 12px; }
+.picker, #viewer { display: grid; gap: 12px; min-width: 0; }
+.row, .chips { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+.chips button { font-variant-numeric: tabular-nums; }
+#message { margin: 0; color: var(--muted); }
+#message:empty { display: none; }
+#clock { font-variant-numeric: tabular-nums; font-size: 1.25rem; }
+video { width: 100%; max-height: 72vh; aspect-ratio: 16 / 9; background: #000; border-radius: 6px; }
+#download { margin-left: auto; }
+@media (max-width: 600px) { #download { margin-left: 0; } }

@@ -1,6 +1,6 @@
 # Docker version. Install as /etc/systemd/system/cctv-backup.service so cctv-backup.timer starts it.
 [Unit]
-Description=CCTV backup from NVR to S3 (Docker)
+Description=CCTV backup from NVR to Backblaze B2 (Docker)
 Requires=docker.service
 Wants=network-online.target
 After=docker.service network-online.target
@@ -8,4 +8,4 @@ After=docker.service network-online.target
 [Service]
 Type=oneshot
 # Host network: the container uses the VPS's WireGuard link directly
-ExecStart=/usr/bin/docker run --rm --name cctv-backup --network host --read-only --cap-drop ALL --security-opt no-new-privileges -v /etc/cctv-backup.env:/etc/cctv-backup.env:ro cctv-backup
+ExecStart=/usr/bin/docker run --rm --name cctv-backup --network host --read-only --cap-drop ALL --security-opt no-new-privileges --mount type=volume,dst=/tmp -v /etc/cctv-backup.env:/etc/cctv-backup.env:ro cctv-backup

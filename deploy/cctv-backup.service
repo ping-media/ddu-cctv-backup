@@ -1,11 +1,13 @@
 [Unit]
-Description=CCTV backup from NVR to S3
+Description=CCTV backup from NVR to Backblaze B2
 Wants=network-online.target
 After=network-online.target
 
 [Service]
 Type=oneshot
 User=cctv-backup
+# PrivateTmp puts temporary video in /tmp or /var/tmp; use the disk, not memory
+Environment=TMPDIR=/var/tmp
 ExecStart=/usr/bin/python3 /opt/cctv-backup/backup.py
 NoNewPrivileges=yes
 ProtectSystem=strict

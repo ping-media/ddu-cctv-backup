@@ -38,7 +38,7 @@ if ($LASTEXITCODE) { throw "Could not protect the files in $root" }
 $python = "$root\.venv\Scripts\python.exe"
 & py -3 -m venv --clear "$root\.venv"   # always rebuilt: never run a Python that was already lying here
 if ($LASTEXITCODE) { throw 'Could not create the Python environment. Is a backup running?' }
-& $python -m pip install --quiet --disable-pip-version-check 'boto3>=1.35,<2' tzdata
+& $python -m pip install --quiet --disable-pip-version-check 'boto3>=1.36,<2' tzdata 'imageio-ffmpeg>=0.6,<1'
 if ($LASTEXITCODE) { throw 'Could not install the Python packages. Is the internet working?' }
 
 if (-not (Test-Path "$root\.env")) {
@@ -57,4 +57,11 @@ Write-Host 'Windows will now ask for permission to create the nightly task.'
 $arguments = "-NoProfile -ExecutionPolicy Bypass -File `"$PSCommandPath`" -RegisterFor `"$me`""
 $p = Start-Process powershell -Verb RunAs -Wait -PassThru -ArgumentList $arguments
 if ($p.ExitCode) { throw 'The nightly task was not created.' }
-Write-Host 'Done. The backup runs every night at 00:15.' -ForegroundColor Green
+
+$shortcut = (New-Object -ComObject WScript.Shell).CreateShortcut("$([Environment]::GetFolderPath('Desktop'))\CCTV Backup.lnk")
+$shortcut.TargetPath = "$root\.venv\Scripts\pythonw.exe"   # pythonw: no black window behind it
+$shortcut.Arguments = "`"$root\gui.py`""
+$shortcut.WorkingDirectory = $root
+$shortcut.IconLocation = "$env:SystemRoot\System32\imageres.dll,18"
+$shortcut.Save()
+Write-Host 'Done. The backup runs every night at 00:15. Open "CCTV Backup" on the desktop to see it or to upload by hand.' -ForegroundColor Green

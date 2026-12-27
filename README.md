@@ -1,10 +1,14 @@
 # CCTV backup
 
 Every night at 00:15 India time, an office computer (or a VPS) copies the previous day's 9:00 am to 6:00 pm recordings from
-the office NVR to S3. It also re-checks the 2 days before that and uploads anything missing. It only
+the office NVR to a private Backblaze B2 bucket. It also re-checks the 2 days before that and uploads anything missing. It only
 reads from the NVR; local recordings are never changed.
 
-Files are stored as `cam01/2026-12-24/09.00.00-10.00.00.cpv`.
+Each recording is downloaded, converted to `.mp4` (the picture is copied, not re-encoded), uploaded, and removed from
+the computer. Files are stored as `cam01/2026-12-24/09.00.00-10.00.00.mp4`. If a conversion fails, the original `.cpv`
+is stored instead and reported. Needs about 5 GB of free disk space.
+
+To watch recordings from anywhere, see [Web viewer](#web-viewer-on-vercel).
 
 ## Windows laptop in the office (the setup in use)
 
@@ -18,31 +22,64 @@ No VPS, VPN or Docker needed.
 4. In Windows power settings, while plugged in: sleep "Never" and closing the lid "Do nothing". Keep it plugged in.
    Set the time zone to India.
 
-**Upload by hand:** double-click `windows\Upload now.bat`, then type a date and cameras, or press Enter for
-yesterday and all cameras. Files already in S3 are skipped. For today, only finished hours are uploaded.
+**Update to a newer version:** when no backup is running, copy the new files over the old ones, keep your `.env`, and run
+`windows\Setup.bat` again.
 
-**Check the nightly backup:** open `backup.log`; each good night ends with `backup complete`. To run it now,
-open Task Scheduler, right-click `CCTV Backup`, choose Run.
+**Everyday use:** open **CCTV Backup** on the desktop. It shows the progress of the current upload, including the nightly
+one, what is in Backblaze for the last 7 days, and the log. To upload by hand, pick a date and cameras and press Start upload.
+Files already in Backblaze are skipped; for today, only finished hours are uploaded. Closing the window does not stop an upload.
 
 If the laptop was off at 00:15, the backup starts when it is next on, and may then use up to 40 Mbps in office hours.
 
-## AWS
+## Backblaze B2
 
-See step 2 below. The rest of the numbered steps are for running it on a VPS instead.
+1. Create a Backblaze account. **Its region is fixed at sign-up;** none is in India, EU Central is the closest. Add a
+   payment method: only the first 10 GB is free.
+2. Create a **private** bucket. Its page shows the **Endpoint**, like `s3.eu-central-003.backblazeb2.com`.
+3. Bucket > Lifecycle Settings > Use custom lifecycle rules, File Path empty: `daysFromUploadingToHiding` 180 and
+   `daysFromHidingToDeleting` 1. This removes recordings after 6 months.
+4. Create two application keys (not the master key), each limited to this bucket, with "Allow List All Bucket Names":
+   - **Read and Write** for the office computer. Put it in `.env`. It can also delete files, so keep it only there.
+   - **Read Only** for the web viewer.
+
+The numbered steps below are for running it on a VPS instead of the laptop.
+
+## Web viewer on Vercel
+
+`viewer/` is a small private website to pick a date, camera and hour, then watch or download. It has one password and
+no database. It cannot delete or change recordings.
+
+1. Use the **Read Only** Backblaze key (see [Backblaze B2](#backblaze-b2)), never the backup's key.
+2. **Vercel:** Add New > Project, import this repository, and set **Root Directory** to `viewer`.
+3. Add these environment variables, then Deploy:
+
+   | Name | Value |
+   |---|---|
+   | `VIEWER_PASSWORD` | A long random password, at least 16 characters. Nothing else protects the videos. |
+   | `B2_ENDPOINT` | The bucket's Endpoint |
+   | `B2_KEY_ID` | keyID of the Read Only key |
+   | `B2_APPLICATION_KEY` | applicationKey of the Read Only key |
+   | `B2_BUCKET` | Bucket name |
+
+After changing a variable, redeploy. Changing the password signs out every device. A video link stops working after 6
+hours; until then anyone who has the link can open that video, so do not share links.
+
+**Try it on this computer first:** put the same settings in `viewer/.env` as `NAME=value` lines, then run
+`python3 viewer/run_local.py` (needs boto3) and open http://localhost:8799 in Chrome.
+
+Videos are H.265: use a recent Chrome, Edge or Safari. If the picture stays black, download the file and use VLC.
 
 # Alternative: VPS
 
-## 1. Test from an office computer (no AWS needed)
+## 1. Test from an office computer (no Backblaze account needed)
 
     cp config.example.env test.env      # fill in CAMERAS and NVR_USER; leave NVR_PASS empty to be asked
     python3 backup.py --config test.env --list
     python3 backup.py --config test.env --probe     # downloads one full hour, discards it
 
-## 2. AWS
+## 2. Backblaze
 
-In the AWS console, region Mumbai: CloudFormation > Create stack > upload `deploy/aws.yaml`. Enter the
-retention days and alert email, then confirm the email AWS sends you. The stack's Outputs give the
-bucket name, topic ARN and user name. In IAM, create an access key for that user.
+See [Backblaze B2](#backblaze-b2) above.
 
 ## 3. Link the VPS to the office (WireGuard)
 
@@ -80,9 +117,9 @@ Start both with `sudo systemctl enable --now wg-quick@wg0`. Give the NVR a fixed
 
 ## 4. Install on the VPS (Ubuntu or Debian)
 
-    sudo apt install python3-boto3 wireguard
+    sudo apt install python3-boto3 ffmpeg wireguard
     sudo useradd --system --shell /usr/sbin/nologin cctv-backup
-    sudo install -D -m 755 backup.py /opt/cctv-backup/backup.py
+    sudo install -D -m 755 -t /opt/cctv-backup backup.py convert.py
     sudo install -m 640 -g cctv-backup config.example.env /etc/cctv-backup.env
     sudo nano /etc/cctv-backup.env
     sudo -u cctv-backup python3 /opt/cctv-backup/backup.py --probe
@@ -103,19 +140,20 @@ Needs Docker and WireGuard on the VPS. From this folder:
     sudo systemctl daemon-reload
     sudo systemctl enable --now cctv-backup.timer
 
-Passwords stay in `/etc/cctv-backup.env`, outside the image. After changing `backup.py`, build again.
+Passwords stay in `/etc/cctv-backup.env`, outside the image. After changing `backup.py` or `convert.py`, build again.
 The commands below are the same for both versions.
 
 ## Run and check
 
 Run now: `sudo systemctl start --no-block cctv-backup`. Logs: `journalctl -u cctv-backup`.
 
-If the VPS itself is down, no alert can be sent; the next run catches up on up to 3 days.
+If the VPS was down, the next run catches up on up to 3 days.
 
 ## Watch a recording
 
-Download the `.cpv` from S3, install ffmpeg, then run `python3 convert.py file.cpv` to get an `.mp4`.
+Use the web viewer, or download the `.mp4` from Backblaze. For an older `.cpv`, install ffmpeg and run `python3 convert.py file.cpv`.
 
 ## Tests
 
     python3 test_backup.py
+    python3 viewer/test_api.py     # needs boto3

@@ -1,3 +1,4 @@
-# Only the script goes into the image; passwords never do
+# Only the scripts go into the image; passwords never do
 *
 !backup.py
+!convert.py
