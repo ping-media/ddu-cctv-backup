@@ -5,6 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>CCTV recordings</title>
 <link rel="icon" href="data:,">
+<link rel="preload" href="fonts/barlow-400.woff2" as="font" type="font/woff2" crossorigin>
 <link rel="stylesheet" href="style.css">
 <script src="app.js" defer></script>
 </head>
@@ -20,31 +21,76 @@
 <main id="app" hidden>
   <header>
     <h1>CCTV recordings</h1>
-    <button id="logout">Sign out</button>
+    <button id="logout" class="quiet">Sign out</button>
   </header>
 
-  <section class="picker">
-    <div class="row">
-      <button id="day-back" aria-label="Previous day">&lsaquo;</button>
-      <input id="date" type="date" aria-label="Date">
-      <button id="day-next" aria-label="Next day">&rsaquo;</button>
-    </div>
-    <div id="cameras" class="chips" role="group" aria-label="Camera"></div>
-    <div id="hours" class="chips" role="group" aria-label="Hour"></div>
-  </section>
+  <form id="filters">
+    <label>Dates
+      <select id="range">
+        <option value="today">Today</option>
+        <option value="yesterday">Yesterday</option>
+        <option value="3">Last 3 days</option>
+        <option value="7">Last 7 days</option>
+        <option value="30">Last 30 days</option>
+        <option value="month" selected>This month</option>
+        <option value="last-month">Last month</option>
+        <option value="custom">Choose dates</option>
+      </select>
+    </label>
+    <span id="custom" hidden>
+      <label>From <input id="from" type="date"></label>
+      <label>To <input id="to" type="date"></label>
+    </span>
+    <label>Show
+      <select id="only">
+        <option value="all">All days</option>
+        <option value="incomplete">Incomplete days</option>
+        <option value="complete">Complete days</option>
+      </select>
+    </label>
+    <label>Camera
+      <select id="camera"></select>
+    </label>
+    <button id="refresh" type="button">Refresh</button>
+  </form>
 
-  <p id="message" role="status"></p>
+  <p id="summary" role="status"></p>
 
-  <section id="viewer" hidden>
-    <div class="bar"><strong id="title"></strong><time id="clock"></time></div>
-    <video id="video" controls playsinline preload="metadata"></video>
-    <div class="row">
+  <div class="board">
+    <section aria-label="Calendar">
+      <div class="month">
+        <button id="earlier" class="quiet" aria-label="Earlier">&lsaquo;</button>
+        <h2 id="period"></h2>
+        <button id="later" class="quiet" aria-label="Later">&rsaquo;</button>
+      </div>
+      <div id="calendar"></div>
+      <ul class="legend">
+        <li><i class="has"></i>Backed up</li>
+        <li><i class="gone"></i>Missing</li>
+        <li><i class="old"></i>Not converted</li>
+        <li class="how">In each day, a row is a camera and a column is an hour.</li>
+      </ul>
+    </section>
+
+    <section id="day" aria-label="Selected day" hidden>
+      <h2 id="day-title"></h2>
+      <p id="day-status"></p>
+      <table id="hours"></table>
+      <p class="hint">Choose a square to open that hour.</p>
+    </section>
+  </div>
+
+  <section id="viewer" aria-label="Recording" hidden>
+    <div class="bar"><h2 id="title"></h2><time id="clock"></time></div>
+    <video id="video" controls playsinline preload="none"></video>
+    <p id="message" role="status"></p>
+    <div class="controls">
       <button id="prev">Previous hour</button>
       <button id="next">Next hour</button>
       <label>Speed
         <select id="speed"><option value="1">1x</option><option value="2">2x</option><option value="4">4x</option><option value="8">8x</option></select>
       </label>
-      <form id="jump" class="row">
+      <form id="jump">
         <label>Go to time <input id="time" type="time" step="1" required></label>
         <button>Go</button>
       </form>

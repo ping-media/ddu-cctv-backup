@@ -19,9 +19,15 @@ class ApiTest(unittest.TestCase):
             p.start()
             self.addCleanup(p.stop)
         self.client = index.s3()  # real client: links are signed locally, without contacting Backblaze
-        self.client.list_objects_v2 = lambda Bucket, Prefix, Delimiter=None: (
-            {"CommonPrefixes": [{"Prefix": p} for p in sorted({k[:6] for k in KEYS})]} if Delimiter else
-            {"Contents": [{"Key": k, "Size": 5} for k in sorted(KEYS) if k.startswith(Prefix)]})
+
+        def listing(Bucket, Prefix, Delimiter=None, StartAfter="", MaxKeys=1000):
+            if Delimiter:
+                return {"CommonPrefixes": [{"Prefix": p} for p in sorted({k[:6] for k in KEYS})]}
+            found = [k for k in sorted(KEYS) if k.startswith(Prefix) and k > StartAfter]
+            if Prefix.count("/") == 1:  # whole camera: two at a time, to test long lists
+                return {"Contents": [{"Key": k, "Size": 5} for k in found[:2]], "IsTruncated": len(found) > 2}
+            return {"Contents": [{"Key": k, "Size": 5} for k in found]}
+        self.client.list_objects_v2 = listing
         p = mock.patch("index.s3", return_value=self.client)
         p.start()
         self.addCleanup(p.stop)
@@ -68,7 +74,7 @@ class ApiTest(unittest.TestCase):
 
     def test_cameras_and_files(self):
         cookie = self.login()
-        self.assertEqual(self.call(cookie=cookie)[1], {"cameras": [2, 11]})
+        self.assertEqual(self.call(cookie=cookie)[1], {"cameras": [2, 11], "first": "2026-12-25"})
         status, data, headers = self.call(query="?camera=2&date=2026-12-25", cookie=cookie)
         self.assertEqual((status, headers["Cache-Control"]), (200, "no-store"))
         f, original = data["files"]  # one entry per hour, the .mp4 if there is one
@@ -79,6 +85,18 @@ class ApiTest(unittest.TestCase):
             self.assertTrue(link.startswith("https://bucket.s3.eu-central-003.backblazeb2.com/cam02/2026-12-25/"), link)
             self.assertIn("X-Amz-Expires=21600", link)
             self.assertNotIn(ENV["B2_APPLICATION_KEY"], link)
+
+    def test_summary_for_the_calendar(self):
+        cookie = self.login()
+        KEYS.append("cam02/2026-12-27/16.59.58-17.59.58.mp4")
+        self.addCleanup(KEYS.pop)
+        def days(first, last): return self.call(query=f"?from={first}&to={last}", cookie=cookie)[1]["days"]
+        self.assertEqual(days("2026-12-01", "2026-12-26"), {"2026-12-25": {
+            "2": {"mp4": [9], "cpv": [10], "size": 15}, "11": {"mp4": [9], "cpv": [], "size": 5}}})
+        self.assertEqual(days("2026-12-26", "2026-12-27"), {"2026-12-27": {"2": {"mp4": [17], "cpv": [], "size": 5}}})
+        for query in ("?from=2026-12-01", "?from=2026-12-02&to=2026-12-01", "?from=2020-01-01&to=2026-12-01", "?from=2026-02-30&to=2026-03-01"):
+            self.assertEqual(self.call(query=query, cookie=cookie)[0], 400, query)
+        self.assertEqual(self.call(query="?from=2026-12-01&to=2026-12-02")[0], 401)
 
     def test_bad_camera_or_date(self):
         cookie = self.login()

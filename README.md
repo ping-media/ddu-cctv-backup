@@ -57,8 +57,9 @@ The numbered steps below are for running it on a VPS instead of the laptop.
 
 ## Web viewer on Vercel
 
-`viewer/` is a small private website to pick a date, camera and hour, then watch or download. It has one password and
-no database. It cannot delete or change recordings.
+`viewer/` is a small private website. A calendar shows which cameras and hours are backed up for each day; choose an hour
+to watch or download it. Video is only downloaded after pressing play. It has one password and no database, and it cannot
+delete or change recordings.
 
 1. Use the **Read Only** Backblaze key (see [Backblaze B2](#backblaze-b2)), never the backup's key.
 2. **Vercel:** Add New > Project, import this repository, and set **Root Directory** to `viewer`.

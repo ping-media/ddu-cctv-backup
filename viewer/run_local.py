@@ -12,15 +12,16 @@ HERE = pathlib.Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE / "api"))
 import index
 
-TYPES = {".html": "text/html; charset=utf-8", ".js": "text/javascript", ".css": "text/css", ".mp4": "video/mp4"}
+TYPES = {".html": "text/html; charset=utf-8", ".js": "text/javascript", ".css": "text/css", ".mp4": "video/mp4", ".woff2": "font/woff2"}
 FOLDER = pathlib.Path(sys.argv[1]).resolve() if len(sys.argv) > 1 else None
 
 
 class FolderBucket:
-    def list_objects_v2(self, Bucket, Prefix, Delimiter=None):
+    def list_objects_v2(self, Bucket, Prefix, Delimiter=None, StartAfter="", MaxKeys=1000):
         if Delimiter:
             return {"CommonPrefixes": [{"Prefix": p.name + "/"} for p in sorted(FOLDER.glob("cam*"))]}
-        return {"Contents": [{"Key": Prefix + p.name, "Size": p.stat().st_size} for p in sorted((FOLDER / Prefix).glob("*.mp4"))]}
+        files = {p.relative_to(FOLDER).as_posix(): p.stat().st_size for p in FOLDER.glob("cam*/*/*.mp4")}
+        return {"Contents": [{"Key": k, "Size": files[k]} for k in sorted(files) if k.startswith(Prefix) and k > StartAfter]}
 
     def generate_presigned_url(self, _, ExpiresIn, Params):
         return "/video/" + Params["Key"]

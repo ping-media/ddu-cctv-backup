@@ -1,14 +1,28 @@
 const $ = id => document.getElementById(id);
 const video = $("video");
 const HOURS = [9, 10, 11, 12, 13, 14, 15, 16, 17];
-let cameras = [], camera, files = [], current, request = 0, loadedAt = 0;
+let cameras = [], first, days = {}, range = [], day, open, files = [], loading = 0, opening = 0;
+const links = new Map();  // "camera/day" -> {files, at}: video links, which stop working after 6 hours
 
-const seconds = t => t.split(":").reduce((n, x) => n * 60 + Number(x), 0) * (t.split(":").length === 2 ? 60 : 1);
-const clock = s => [s / 3600, s / 60 % 60, s % 60].map(n => String(Math.floor(n)).padStart(2, "0")).join(":");
+const make = (tag, props = {}, ...children) => {
+  const e = Object.assign(document.createElement(tag), props);
+  e.append(...children);
+  return e;
+};
+const two = n => String(Math.floor(n)).padStart(2, "0");
+const seconds = t => t.split(":").reduce((n, x, i) => n + x * 3600 / 60 ** i, 0);
+const clock = s => [s / 3600, s / 60 % 60, s % 60].map(two).join(":");
 const hourName = h => `${h % 12 || 12} ${h < 12 ? "am" : "pm"}`;
-const localDate = d => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
-// Files can start a few seconds before or after the hour, so go by the middle of the recording
 const hourOf = f => Math.floor((seconds(f.start) + seconds(f.end)) / 2 / 3600);
+const size = bytes => bytes < 1e9 ? `${Math.round(bytes / 1e6)} MB` : `${(bytes / 1e9).toFixed(1)} GB`;
+const count = (n, word) => `${n} ${word}${n === 1 ? "" : "s"}`;
+
+// Days are "2026-12-25" text, always counted in the office's time zone, wherever this page is opened
+const today = () => new Intl.DateTimeFormat("en-CA", {timeZone: "Asia/Kolkata"}).format();
+const addDays = (d, n) => { const x = new Date(d + "T00:00Z"); x.setUTCDate(x.getUTCDate() + n); return x.toISOString().slice(0, 10); };
+const month = (d, n) => { const x = new Date(d.slice(0, 7) + "-01T00:00Z"); x.setUTCMonth(x.getUTCMonth() + n); return x.toISOString().slice(0, 10); };
+const show = (d, options) => new Date(d + "T00:00Z").toLocaleDateString("en-GB", {timeZone: "UTC", ...options});
+const weekday = d => (new Date(d + "T00:00Z").getUTCDay() + 6) % 7;  // Monday = 0
 
 async function api(query = "", body) {
   const r = await fetch("/api" + query, body && {
@@ -26,142 +40,280 @@ function showLogin() {
   $("password").focus();
 }
 
-function button(text, pressed, onclick, disabled = false) {
-  const b = document.createElement("button");
-  b.textContent = text;
-  b.disabled = disabled;
-  b.setAttribute("aria-pressed", pressed);
-  b.onclick = onclick;
-  return b;
+// ---- Dates shown
+
+function chosenRange() {
+  const now = today(), kind = $("range").value;
+  if (kind === "today") return [now, now];
+  if (kind === "yesterday") return [addDays(now, -1), addDays(now, -1)];
+  if (kind === "month") return [month(now, 0), addDays(month(now, 1), -1)];
+  if (kind === "last-month") return [month(now, -1), addDays(month(now, 0), -1)];
+  if (kind === "custom") return [$("from").value, $("to").value].sort();
+  return [addDays(now, 1 - kind), now];
 }
+
+function setCustom(from, to) {
+  $("range").value = "custom";
+  $("custom").hidden = false;
+  [$("from").value, $("to").value] = [from, to];
+}
+
+const wholeMonth = ([a, b]) => a.endsWith("-01") && b === addDays(month(a, 1), -1);
+
+function shift(n) {
+  const [a, b] = range;
+  if (wholeMonth(range) || $("range").value === "30") {
+    const m = month(b, n);
+    setCustom(m, addDays(month(m, 1), -1));
+  } else {
+    const length = (Date.parse(b) - Date.parse(a)) / 864e5 + 1;
+    setCustom(addDays(a, n * length), addDays(b, n * length));
+  }
+  load();
+}
+
+async function load(alsoWait) {
+  const [from, to] = chosenRange(), mine = ++loading;
+  if (!from || !to) return;
+  range = [from, to];
+  $("summary").textContent = "Checking the backups…";
+  try {
+    const [r] = await Promise.all([api(`?from=${from}&to=${to}`), alsoWait]);
+    if (mine !== loading) return;  // a newer choice was made meanwhile
+    days = r.days;
+  } catch (e) {
+    if (mine === loading) $("summary").textContent = e.message;
+    return;
+  }
+  const inRange = d => d && d >= from && d <= to;
+  if (!inRange(day)) {
+    day = Object.keys(days).sort().at(-1) ?? (from === to ? from : undefined);
+    closeVideo();
+  }
+  draw();
+}
+
+// ---- Calendar
+
+const shownCameras = () => $("camera").value ? [Number($("camera").value)] : cameras;
+
+// "waiting": that day's backup only starts after midnight. "before": earlier than the first stored recording.
+function check(d) {
+  const cams = shownCameras(), stored = cams.map(c => days[d]?.[c] ?? {mp4: [], cpv: [], size: 0});
+  const want = cams.length * HOURS.length;
+  const have = stored.reduce((n, s) => n + HOURS.filter(h => s.mp4.includes(h) || s.cpv.includes(h)).length, 0);
+  const state = d > today() ? "future" : have >= want ? "complete" : d === today() ? "waiting" : !first || d < first ? "before" : "incomplete";
+  return {state, have, want, size: stored.reduce((n, s) => n + s.size, 0)};
+}
+
+const squareKind = (d, c, h, state) =>
+  days[d]?.[c]?.mp4.includes(h) ? "has" : days[d]?.[c]?.cpv.includes(h) ? "old" : state === "incomplete" ? "gone" : "idle";
+
+function picture(d, state) {
+  const cams = shownCameras(), svg = document.createElementNS("http://www.w3.org/2000/svg", "svg"), paths = {};
+  const tall = 90 / cams.length;
+  svg.setAttribute("viewBox", "0 0 89 89");
+  svg.setAttribute("preserveAspectRatio", "none");
+  svg.setAttribute("aria-hidden", "true");
+  cams.forEach((c, y) => HOURS.forEach((h, x) => {
+    const kind = squareKind(d, c, h, state);
+    paths[kind] = (paths[kind] ?? "") + `M${x * 10} ${y * tall}h9v${tall - 1}h-9z`;
+  }));
+  for (const [kind, path] of Object.entries(paths)) {
+    const p = document.createElementNS("http://www.w3.org/2000/svg", "path");
+    p.setAttribute("class", kind);
+    p.setAttribute("d", path);
+    svg.append(p);
+  }
+  return svg;
+}
+
+const LABEL = {complete: "Complete", waiting: "Tonight", future: "", before: ""};
 
 function draw() {
-  $("cameras").replaceChildren(...cameras.map(c => button(`Camera ${c}`, c === camera, () => { camera = c; load(); })));
-  $("hours").replaceChildren(...HOURS.map(h => {
-    const f = files.find(f => hourOf(f) === h);
-    return button(hourName(h), !!f && f === current, () => play(f), !f);
-  }));
-  const i = files.indexOf(current);
-  $("prev").disabled = i <= 0;
-  $("next").disabled = i < 0 || i === files.length - 1;
+  const [from, to] = range, weeks = to >= addDays(from, 7), only = $("only").value;
+  const list = [];
+  for (let d = from; d <= to; d = addDays(d, 1)) list.push({d, ...check(d)});
+
+  $("period").textContent = wholeMonth(range) ? show(from, {month: "long", year: "numeric"})
+    : from === to ? show(from, {day: "numeric", month: "long", year: "numeric"})
+    : `${show(from, {day: "numeric", month: "short"})} to ${show(to, {day: "numeric", month: "short", year: "numeric"})}`;
+  $("later").disabled = to >= today();
+
+  const calendar = $("calendar");
+  calendar.className = weeks ? "weeks" : "days";
+  calendar.replaceChildren();
+  if (weeks) {
+    for (let n = 0; n < 7; n++) calendar.append(make("div", {className: "weekday", textContent: show(addDays("2026-12-21", n), {weekday: "short"})}));
+    for (let n = weekday(from); n > 0; n--) calendar.append(make("div"));
+  }
+  for (const {d, state, have, want} of list) {
+    const label = LABEL[state] ?? `${have} of ${want}`;
+    const number = weeks ? show(d, d.endsWith("-01") && !wholeMonth(range) ? {day: "numeric", month: "short"} : {day: "numeric"})
+      : show(d, {weekday: "short", day: "numeric"});
+    const b = make("button", {className: `day ${state}`, disabled: state === "future", onclick: () => { day = d; closeVideo(); draw(); }},
+      make("span", {}, make("b", {textContent: number}), make("small", {textContent: weeks && state === "complete" ? "" : label})), picture(d, state));
+    b.classList.toggle("off", only !== "all" && only !== state);
+    b.setAttribute("aria-pressed", d === day);
+    b.setAttribute("aria-label", `${show(d, {weekday: "long", day: "numeric", month: "long"})}, ${{before: "before backups began", waiting: "backs up tonight", complete: "complete", future: "not yet"}[state] ?? `incomplete, ${have} of ${want} hours`}`);
+    calendar.append(b);
+  }
+  drawSummary(list);
+  drawDay();
 }
 
+function drawSummary(list) {
+  const complete = list.filter(x => x.state === "complete"), bad = list.filter(x => x.state === "incomplete");
+  const missing = bad.reduce((n, x) => n + x.want - x.have, 0), stored = list.reduce((n, x) => n + x.size, 0);
+  const names = bad.length <= 3 ? bad.map(x => show(x.d, {day: "numeric", month: "long"})).join(" and ") : "";
+  $("summary").textContent = !complete.length && !bad.length
+    ? list.some(x => x.state === "waiting") ? "Today’s recordings are backed up after midnight." : "No backups in these dates."
+    : !bad.length ? `${complete.length === 1 ? "1 day is" : `All ${complete.length} days are`} fully backed up, ${size(stored)} in total.`
+    : `${complete.length ? `${count(complete.length, "day")} complete. ` : ""}${count(missing, "hour")} missing ${names ? `on ${names}` : `across ${bad.length} days`}.`;
+}
+
+// ---- One day
+
+function drawDay() {
+  $("day").hidden = !day;
+  if (!day) return;
+  const {state, have, want, size: stored} = check(day), cams = shownCameras();
+  $("day-title").textContent = show(day, {weekday: "long", day: "numeric", month: "long"});
+  $("day-status").className = state;
+  const gone = cams.filter(c => HOURS.every(h => squareKind(day, c, h, state) === "gone"));
+  $("day-status").textContent = {
+    complete: `All ${want} hours are backed up, ${size(stored)}.`,
+    waiting: "This day is backed up after midnight.",
+    before: "Backups had not started yet.",
+  }[state] ?? (!have ? "Nothing was backed up." : `${count(want - have, "hour")} missing.${gone.length ? ` Nothing from ${gone.length === 1 ? "camera" : "cameras"} ${gone.join(", ")}.` : ""}`);
+
+  const head = make("tr", {}, make("th", {textContent: "Cam"}), ...HOURS.map(h => make("th", {scope: "col", textContent: h % 12 || 12, title: hourName(h)})));
+  const rows = cams.map(c => make("tr", {}, make("th", {scope: "row", textContent: c}), ...HOURS.map(h => {
+    const kind = squareKind(day, c, h, state), name = `Camera ${c}, ${hourName(h)}`;
+    if (kind === "gone" || kind === "idle") return make("td", {}, make("i", {className: kind, title: `${name}: ${kind === "gone" ? "missing" : "not backed up yet"}`}));
+    const b = make("button", {className: kind, title: name, onclick: () => choose(c, h)});
+    b.setAttribute("aria-label", name);
+    b.setAttribute("aria-pressed", open?.camera === c && hourOf(open.file) === h);
+    return make("td", {}, b);
+  })));
+  $("hours").replaceChildren(make("thead", {}, head), make("tbody", {}, ...rows));
+}
+
+// ---- Player. Nothing is downloaded until play is pressed: video traffic costs money.
+
 function closeVideo() {
-  current = undefined;
+  opening++;  // forget a recording that is still being looked up
+  open = undefined;
   video.removeAttribute("src");
   video.load();
   $("viewer").hidden = true;
 }
 
-async function start() {
-  try {
-    ({cameras} = await api());
-  } catch (e) {
-    if ($("login").hidden) { $("app").hidden = false; $("message").textContent = e.message; }
-    return;
-  }
-  $("login").hidden = true;
-  $("app").hidden = false;
-  if (!$("date").value) {
-    const d = new Date();
-    $("date").max = localDate(d);
-    d.setDate(d.getDate() - 1);
-    $("date").value = localDate(d);
-  }
-  camera ??= cameras[0];
-  if (camera === undefined) { $("message").textContent = "The bucket has no recordings yet."; return; }
-  load();
+async function linksFor(c, d) {
+  const key = `${c}/${d}`, known = links.get(key);
+  if (known && Date.now() - known.at < 5 * 3600e3) return known.files;
+  const r = await api(`?camera=${c}&date=${d}`);
+  links.set(key, {files: r.files, at: Date.now()});
+  return r.files;
 }
 
-// Keeps the same time of day when switching camera or date, so an event can be followed
-async function load() {
-  const at = current && seconds(current.start) + video.currentTime;
-  const mine = ++request;
-  closeVideo();
-  files = [];
-  draw();
-  if (!$("date").value) return;
-  $("message").textContent = "Loading…";
+const position = () => video.readyState ? video.currentTime : open?.offset ?? 0;
+
+// Keeps the same minute when only the camera changes, so an event can be followed
+async function choose(c, h, offset) {
+  const d = day, mine = ++opening;
+  if (offset === undefined) offset = open && open.camera !== c && hourOf(open.file) === h ? position() : 0;
   try {
-    const r = await api(`?camera=${camera}&date=${$("date").value}`);
-    if (mine !== request) return;  // a newer choice was made meanwhile
-    files = r.files;
-    loadedAt = Date.now();
-    const waiting = files.filter(f => !f.play).length;
-    $("message").textContent = !files.length ? "No recordings for this camera and date."
-      : waiting ? `${waiting} of ${files.length} recordings are not converted to MP4 yet. They can be downloaded but not played here.` : "";
+    const list = await linksFor(c, d);
+    if (mine !== opening) return;
+    const f = list.find(f => hourOf(f) === h);
+    if (!f) throw new Error("This recording is no longer stored. Press Refresh.");
+    files = list;
+    openFile(c, f, offset);
   } catch (e) {
-    if (mine === request) $("message").textContent = e.message;
-    return;
+    if (mine !== opening || $("app").hidden) return;
+    $("viewer").hidden = false;
+    $("message").textContent = e.message;
   }
-  draw();
-  if (at !== undefined && files.length) goTo(at);
 }
 
-async function play(f, offset = 0) {
-  if (Date.now() - loadedAt > 5 * 3600e3) {  // links stop working after 6 hours: get new ones first
-    const start = f.start;
-    await load();
-    f = files.find(f => f.start === start);
-    if (!f) return;
-  }
-  current = f;
-  $("message").textContent = f.play ? "" : "This recording is not converted to MP4 yet, so it cannot be played here. You can download the original .cpv file.";
+function openFile(c, f, offset) {
+  open = {camera: c, file: f, offset};
   $("viewer").hidden = false;
-  video.hidden = !f.play;
-  $("title").textContent = `Camera ${camera}, ${$("date").value}`;
-  $("download").href = f.download;
-  $("download").textContent = `Download (${Math.round(f.size / 1e6)} MB)`;
+  $("title").textContent = `Camera ${c}, ${show(day, {day: "numeric", month: "long"})}, ${hourName(hourOf(f))}`;
   $("clock").textContent = clock(seconds(f.start) + offset);
+  $("download").href = f.download;
+  $("download").textContent = `Download ${size(f.size)}`;
+  $("message").textContent = f.play ? "Press play to start. No video is downloaded before that."
+    : "This recording is not converted to MP4, so it cannot be played here. You can download the original .cpv file.";
+  video.hidden = !f.play;
   video.defaultPlaybackRate = Number($("speed").value);
-  if (!f.play) {
-    video.removeAttribute("src");
-    video.load();
-    draw();
-    return;
-  }
-  video.src = f.play;
-  video.onloadedmetadata = () => {
-    if (offset) video.currentTime = offset;
-    if (!video.videoWidth) unsupported();
-  };
-  video.play().catch(() => {});  // the browser may want a tap on the play button first
-  draw();
-}
-
-function goTo(t) {
-  const f = files.find(f => t >= seconds(f.start) && t < seconds(f.end));
-  if (!f) { $("message").textContent = `No recording at ${clock(t)}.`; return; }
-  if (f === current && video.readyState) { video.currentTime = t - seconds(f.start); $("message").textContent = ""; }
-  else play(f, t - seconds(f.start));
+  // Calling load() here would make Chrome download at once, even with preload="none"
+  if (f.play) video.src = f.play;
+  else { video.removeAttribute("src"); video.load(); }
+  const i = files.indexOf(f);
+  $("prev").disabled = i <= 0;
+  $("next").disabled = i === files.length - 1;
+  drawDay();
+  $("viewer").scrollIntoView({block: "nearest", behavior: matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth"});
 }
 
 function unsupported() {
   $("message").textContent = "This browser cannot show this video (H.265). Try Chrome, Edge or Safari on another device, or download it and open it in VLC.";
 }
 
+video.onloadedmetadata = () => {
+  if (open?.offset) video.currentTime = open.offset;
+  if (!video.videoWidth) unsupported();
+};
+video.onplay = () => { $("message").textContent = ""; };
+video.ontimeupdate = () => { if (open && video.readyState) $("clock").textContent = clock(seconds(open.file.start) + video.currentTime); };
 video.onerror = () => {
-  if (!current) return;
-  if (video.error?.code === MediaError.MEDIA_ERR_NETWORK)
-    $("message").textContent = "The connection was lost. Press the hour again to continue.";
+  if (!open) return;
+  if (video.error?.code === MediaError.MEDIA_ERR_NETWORK) $("message").textContent = "The connection was lost. Choose the hour again to continue.";
   else unsupported();
 };
-video.ontimeupdate = () => { if (current) $("clock").textContent = clock(seconds(current.start) + video.currentTime); };
-const step = n => { const f = files[files.indexOf(current) + n]; if (f) play(f); };
-video.onended = () => step(1);
+
+const step = n => { const f = files[files.indexOf(open.file) + n]; if (f) choose(open.camera, hourOf(f), 0); };
 $("prev").onclick = () => step(-1);
 $("next").onclick = () => step(1);
 $("speed").onchange = () => { video.defaultPlaybackRate = video.playbackRate = Number($("speed").value); };
-$("jump").onsubmit = e => { e.preventDefault(); goTo(seconds($("time").value)); };
-$("date").onchange = load;
-const day = n => {
-  if (!$("date").value) return;
-  const [y, m, d] = $("date").value.split("-").map(Number);
-  const next = localDate(new Date(y, m - 1, d + n));
-  if (next <= $("date").max) { $("date").value = next; load(); }
+$("jump").onsubmit = e => {
+  e.preventDefault();
+  const t = seconds($("time").value), f = files.find(f => t >= seconds(f.start) && t < seconds(f.end));
+  if (!f) { $("message").textContent = `No recording at ${clock(t)}.`; return; }
+  const offset = t - seconds(f.start);
+  if (f === open.file && video.readyState) video.currentTime = offset;
+  else choose(open.camera, hourOf(f), offset);
 };
-$("day-back").onclick = () => day(-1);
-$("day-next").onclick = () => day(1);
+
+// ---- Page
+
+$("range").onchange = () => {
+  if ($("range").value === "custom") setCustom(...range); else $("custom").hidden = true;
+  load();
+};
+$("from").onchange = $("to").onchange = () => load();
+$("only").onchange = draw;
+$("camera").onchange = draw;
+$("refresh").onclick = start;
+$("filters").onsubmit = e => e.preventDefault();
+$("earlier").onclick = () => shift(-1);
+$("later").onclick = () => shift(1);
+
+async function start() {
+  links.clear();
+  $("login").hidden = true;
+  $("app").hidden = false;
+  await load(api().then(showCameras));
+}
+
+function showCameras(r) {
+  ({cameras, first} = r);
+  const chosen = $("camera").value;
+  $("camera").replaceChildren(make("option", {value: "", textContent: "All cameras"}), ...cameras.map(c => make("option", {value: c, textContent: `Camera ${c}`})));
+  $("camera").value = cameras.includes(Number(chosen)) ? chosen : "";
+}
 
 $("login").onsubmit = async e => {
   e.preventDefault();
@@ -172,5 +324,5 @@ $("login").onsubmit = async e => {
     start();
   } catch (e) { $("login-error").textContent = e.message; }
 };
-$("logout").onclick = () => api("", {logout: true}).then(showLogin, e => { $("message").textContent = e.message; });
+$("logout").onclick = () => api("", {logout: true}).then(showLogin, e => { $("summary").textContent = e.message; });
 start();
