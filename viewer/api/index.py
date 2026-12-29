@@ -1,6 +1,7 @@
 """The viewer's only server code: checks the password, lists recordings, hands out temporary video links.
 
-GET  /api                          -> {"cameras": [2, 3], "first": "2026-12-25"}   (first day with any recording)
+GET  /api                          -> {"cameras": [2, 3], "first": "2026-12-25", "hours": {"2": [9, 10]}}
+                                      first: first day with any recording; hours: what backup.py is set to store
 GET  /api?from=2026-12-01&to=2026-12-31
                                    -> {"days": {"2026-12-25": {"2": {"mp4": [9, 10], "cpv": [], "size": 1631000000}}}}
 GET  /api?camera=2&date=2026-12-25 -> {"files": [{"start", "end", "size", "play", "download"}]}
@@ -73,7 +74,11 @@ def each_camera(client, work):
 
 def overview(client):
     first = each_camera(client, lambda c: next((day for day, _, _ in camera_keys(client, c, page=1)), None))
-    return {"cameras": list(first), "first": min(filter(None, first.values()), default=None)}
+    try:
+        hours = json.loads(client.get_object(Bucket=os.environ["B2_BUCKET"], Key="hours.json")["Body"].read())
+    except (ClientError, ValueError):  # not written yet
+        hours = {}
+    return {"cameras": sorted({*first, *map(int, hours)}), "hours": hours, "first": min(filter(None, first.values()), default=None)}
 
 
 def summary(client, first, last):

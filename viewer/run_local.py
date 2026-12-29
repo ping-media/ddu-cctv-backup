@@ -4,7 +4,7 @@ python3 viewer/run_local.py                    recordings from the real Backblaz
 python3 viewer/run_local.py local-recordings   recordings from a folder laid out like the bucket, no Backblaze account needed
 Needs boto3. Only this computer can open it.
 """
-import json, os, pathlib, re, sys
+import io, json, os, pathlib, re, sys
 from http.server import ThreadingHTTPServer
 from urllib.parse import unquote
 
@@ -17,6 +17,9 @@ FOLDER = pathlib.Path(sys.argv[1]).resolve() if len(sys.argv) > 1 else None
 
 
 class FolderBucket:
+    def get_object(self, Bucket, Key):
+        return {"Body": io.BytesIO((FOLDER / Key).read_bytes() if (FOLDER / Key).exists() else b"{}")}
+
     def list_objects_v2(self, Bucket, Prefix, Delimiter=None, StartAfter="", MaxKeys=1000):
         if Delimiter:
             return {"CommonPrefixes": [{"Prefix": p.name + "/"} for p in sorted(FOLDER.glob("cam*"))]}

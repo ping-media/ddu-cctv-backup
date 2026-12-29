@@ -13,6 +13,18 @@ if ($RegisterFor) {   # second, administrator part: create the background task
         $settings = New-ScheduledTaskSettingsSet -WakeToRun -StartWhenAvailable -AllowStartIfOnBatteries `
             -DontStopIfGoingOnBatteries -MultipleInstances IgnoreNew -ExecutionTimeLimit (New-TimeSpan -Days 3)
         Register-ScheduledTask -TaskName 'CCTV Backup' -Action $action -Trigger $trigger -Principal $who -Settings $settings -Force | Out-Null
+
+        # Nothing uploads while Windows sleeps. When plugged in: never sleep by itself or on closing the lid,
+        # and if someone puts it to sleep, let the task wake it. The screen still turns off; battery settings stay.
+        $power = '/change standby-timeout-ac 0', '/change hibernate-timeout-ac 0',
+            '/setacvalueindex SCHEME_CURRENT SUB_BUTTONS LIDACTION 0',
+            '/setacvalueindex SCHEME_CURRENT SUB_SLEEP RTCWAKE 1', '/setactive SCHEME_CURRENT'
+        $failed = $false
+        foreach ($p in $power) { & powercfg $p.Split(' '); if ($LASTEXITCODE) { $failed = $true } }
+        if ($failed) {
+            Write-Host 'Could not change every power setting. In Windows power settings, set sleep to "Never" while plugged in.' -ForegroundColor Yellow
+            Read-Host 'Press Enter to continue'
+        }
         exit 0
     } catch { Write-Host $_ -ForegroundColor Red; Read-Host 'Press Enter to close'; exit 1 }
 }
@@ -21,6 +33,15 @@ if (-not $root.StartsWith("$env:USERPROFILE\", [StringComparison]::OrdinalIgnore
     # Elsewhere, other accounts could have planted files before the folder is locked below
     Write-Host "Wrong place. Delete this copy, copy the folder again from the original to $env:USERPROFILE\cctv-backup, and run Setup there." -ForegroundColor Yellow
     exit 1
+}
+# Rebuilding the Python folder under a running backup deletes its files and breaks both. A running .exe cannot be
+# opened for writing, so this also sees a backup that runs in the background.
+foreach ($exe in "$root\.venv\Scripts\python.exe", "$root\.venv\Scripts\pythonw.exe") {
+    if (-not (Test-Path $exe)) { continue }
+    try { [IO.File]::Open($exe, 'Open', 'ReadWrite').Close() } catch {
+        Write-Host 'A backup or the CCTV Backup window is running. Restart the PC, then run Setup again.' -ForegroundColor Yellow
+        exit 1
+    }
 }
 if (-not (Get-Command py -ErrorAction SilentlyContinue)) {
     Write-Host 'Python is not installed. Run this, then start Setup again:' -ForegroundColor Yellow
@@ -58,10 +79,5 @@ $arguments = "-NoProfile -ExecutionPolicy Bypass -File `"$PSCommandPath`" -Regis
 $p = Start-Process powershell -Verb RunAs -Wait -PassThru -ArgumentList $arguments
 if ($p.ExitCode) { throw 'The background task was not created.' }
 
-$shortcut = (New-Object -ComObject WScript.Shell).CreateShortcut("$([Environment]::GetFolderPath('Desktop'))\CCTV Backup.lnk")
-$shortcut.TargetPath = "$root\.venv\Scripts\pythonw.exe"   # pythonw: no black window behind it
-$shortcut.Arguments = "`"$root\gui.py`""
-$shortcut.WorkingDirectory = $root
-$shortcut.IconLocation = "$env:SystemRoot\System32\imageres.dll,18"
-$shortcut.Save()
+& "$PSScriptRoot\icon.ps1"
 Write-Host 'Done. The backup now checks for new recordings every 30 minutes, in the background. Open "CCTV Backup" on the desktop to see it or to upload by hand.' -ForegroundColor Green

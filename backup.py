@@ -11,7 +11,7 @@ backup.py --queue DIR --auto     upload what is new today and in the last DAYS_B
                      every 30 minutes: does nothing if a backup is running, and logs only uploads and problems
 Add --status FILE to keep FILE updated with the progress; creating FILE.stop then stops the run (used by gui.py).
 """
-import argparse, datetime as dt, getpass, hashlib, http.client, json, os, re, shutil, ssl, subprocess, sys, tempfile, threading, time
+import argparse, datetime as dt, getpass, glob, hashlib, http.client, json, os, re, shutil, ssl, subprocess, sys, tempfile, threading, time
 import urllib.error, urllib.request
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
@@ -106,6 +106,23 @@ def parse_day(text, today):
     return day
 
 
+def spans(cfg, cam):
+    """The times to back up for one camera, [(start, end)]: HOURS_<camera>, else HOURS, else START-END."""
+    text = cfg.get(f"HOURS_{cam}") or cfg.get("HOURS") or f"{cfg['START']}-{cfg['END']}"
+    try:
+        found = sorted(tuple(dt.time.fromisoformat(t.strip()) for t in part.split("-")) for part in text.split(","))
+        if all(len(s) == 2 and s[0] < s[1] for s in found):
+            return found
+    except ValueError:
+        pass
+    sys.exit(f"Hours of camera {cam}: {text!r} is not like 09:00-13:00,14:00-18:00")
+
+
+def clock_hours(cfg, cam):
+    """Which of the NVR's one-hour files that means: 08:00-09:30 -> [8, 9]"""
+    return sorted({h for a, b in spans(cfg, cam) for h in range(a.hour, b.hour + (b.minute > 0))})
+
+
 def lock_or_exit(path, quiet=False):
     """Only one backup at a time. Keep the returned file open; the lock ends with the process."""
     f = open(path) if fcntl else open(path + ".lock", "a")
@@ -186,6 +203,13 @@ def load_config(path):
     cfg["CAMERAS"] = parse_cameras(cfg.get("CAMERAS", ""))
     if not cfg["CAMERAS"]:
         sys.exit(f"Set CAMERAS in {path}, e.g. CAMERAS=1,2,5")
+    if cfg.get("START_DATE"):
+        try:
+            cfg["START_DATE"] = str(dt.date.fromisoformat(cfg["START_DATE"].strip()))
+        except ValueError:
+            sys.exit(f"{path}: START_DATE must be a date like 2026-12-12")
+    for cam in cfg["CAMERAS"]:
+        spans(cfg, cam)  # a mistake stops every run at once, not halfway
     for key in ("NVR_URL", "NVR_USER"):
         if not cfg.get(key):
             sys.exit(f"Set {key} in {path}")
@@ -248,8 +272,13 @@ class NVR:
             raise RuntimeError("NVR did not open a search session")
         obj, found = f"&object={m[1]}", []
         try:
-            ok = self.text(f"{base}findFile{obj}&condition.Channel={cam}"
-                           f"&condition.StartTime={quote(str(start))}&condition.EndTime={quote(str(end))}")
+            try:
+                ok = self.text(f"{base}findFile{obj}&condition.Channel={cam}"
+                               f"&condition.StartTime={quote(str(start))}&condition.EndTime={quote(str(end))}")
+            except urllib.error.HTTPError as e:
+                if e.code != 400:  # 400 is how the NVR says it holds nothing for that time
+                    raise
+                ok = ""
             while ok.strip() == "OK":
                 page = self.text(f"{base}findNextFile{obj}&count=100")
                 items = defaultdict(dict)
@@ -406,11 +435,14 @@ def upload(s3, cfg, path, key):
 def transfer(nvr, s3, cfg, todo):
     """Upload the recordings in order, downloading the next one meanwhile. Returns a list of problems."""
     problems = []
-    # One fixed folder, emptied first: a run that was killed leaves gigabytes behind. The lock keeps other runs out.
+    # A run that was killed, or cut off by a restart, leaves gigabytes behind: remove them first. The lock keeps other runs out.
     work = os.path.join(cfg.get("WORK_DIR") or tempfile.gettempdir(), "cctv-backup-work")
-    if os.path.lexists(work):
-        shutil.rmtree(work)
-    os.mkdir(work, 0o700)
+    for old in glob.glob(glob.escape(work) + "*"):
+        shutil.rmtree(old, ignore_errors=True)
+    if os.path.lexists(work):  # Windows will not let this run delete it: never mind, use a new name
+        work += f"-{time.time_ns()}"
+    # 0o700 matters in a shared /tmp. On Windows it locks out other runs of the same user; the temp folder is private anyway
+    os.mkdir(work, 0o700 if fcntl else 0o777)
     try:
         with ThreadPoolExecutor(1) as pool:
             following = None
@@ -440,11 +472,25 @@ def transfer(nvr, s3, cfg, todo):
     return problems
 
 
-def windows(cfg, today, day=None):
-    """(start, end) for the chosen day, or each recent past day, oldest first (the NVR overwrites those first)."""
-    at = lambda day, key: dt.datetime.combine(day, dt.time.fromisoformat(cfg[key]))
-    days = [day] if day else [today - dt.timedelta(days=n) for n in range(int(cfg["DAYS_BACK"]), 0, -1)]
-    return [(at(d, "START"), at(d, "END")) for d in days]
+def past_days(cfg, today):
+    """Oldest first: the NVR overwrites those first. Nothing before START_DATE, if that is set."""
+    days = [today - dt.timedelta(days=n) for n in range(int(cfg["DAYS_BACK"]), 0, -1)]
+    return [d for d in days if str(d) >= cfg.get("START_DATE", "")]
+
+
+def recordings(nvr, cfg, cam, day):
+    """(files that touch the camera's hours, how much of those hours the NVR has no recording for)"""
+    times = [tuple(dt.datetime.combine(day, t) for t in s) for s in spans(cfg, cam)]
+    found = nvr.files(cam, times[0][0], times[-1][1])
+    inside = [in_window(found, *t) for t in times]
+    gap = sum((missing_time(f, *t) for f, t in zip(inside, times)), dt.timedelta())
+    return [f for f in found if any(f in part for part in inside)], gap
+
+
+def share_hours(s3, cfg):
+    """Tell the web viewer which hours to expect."""
+    hours = json.dumps({c: clock_hours(cfg, c) for c in cfg["CAMERAS"]})
+    s3.put_object(Bucket=cfg["B2_BUCKET"], Key="hours.json", Body=hours.encode(), ContentType="application/json")
 
 
 def backup(nvr, s3, cfg, now, day=None, done=None):
@@ -453,10 +499,10 @@ def backup(nvr, s3, cfg, now, day=None, done=None):
     With done, a file that remembers finished camera-days, this is one of many checks a day: it includes today,
     skips what is finished, and reports missing footage once."""
     problems, todo, known = [], [], set()
-    wins = windows(cfg, now.date(), day)
+    days = [day] if day else past_days(cfg, now.date())
     settled = now - dt.timedelta(minutes=5)  # skip the file still being recorded
     if done:
-        wins = [w for w in wins + windows(cfg, now.date(), now.date()) if w[0] < settled]
+        days.append(now.date())
         if os.path.exists(done):
             with open(done) as f:
                 known = set(f.read().splitlines())
@@ -466,34 +512,45 @@ def backup(nvr, s3, cfg, now, day=None, done=None):
             with open(done, "a") as f:
                 f.write(line + "\n")
 
-    for start, end in wins:
+    if done:
+        # monthly too, because the bucket's lifecycle rule removes old files
+        note = f"hours {now:%Y-%m} {[(c, clock_hours(cfg, c)) for c in cfg['CAMERAS']]}"
+        if note not in known:
+            try:
+                share_hours(s3, cfg)
+                remember(note)
+            except Exception as e:  # never a reason to skip the backup
+                log(f"could not tell the web viewer the hours: {e}")
+    for day in days:
         for cam in cfg["CAMERAS"]:
             if STOP.is_set():
                 raise Stopped
-            name = f"camera {cam} {start:%Y-%m-%d}"
-            if name in known:
+            name = f"camera {cam} {day}"
+            times = spans(cfg, cam)
+            seen = f"{name} {','.join(f'{a:%H:%M}-{b:%H:%M}' for a, b in times)}"  # other hours in .env: look again
+            end = dt.datetime.combine(day, times[-1][1])
+            if seen in known or done and dt.datetime.combine(day, times[0][0]) >= settled:
                 continue
             STATUS.update(state="checking", checking=name)
             try:
-                files = in_window(retry(name, lambda: nvr.files(cam, start, end)), start, end)
-                have = s3_sizes(s3, cfg["B2_BUCKET"], f"cam{cam:02d}/{start:%Y-%m-%d}/")
+                files, gap = retry(name, lambda: recordings(nvr, cfg, cam, day))
+                have = s3_sizes(s3, cfg["B2_BUCKET"], f"cam{cam:02d}/{day}/")
             except AuthError:
                 raise
             except Exception as e:
                 problems.append(f"{name}: {e}")
                 continue
-            gap = missing_time(files, start, end)
             files = [f for f in files if f["end"] <= settled]
             # Backblaze shows a file only once it is completely uploaded, so being listed means done.
             # A .cpv is a failed conversion: tried again by hand only, or it would be uploaded again at every check
             new = [f for f in files if s3_key(f) not in have and not (done and s3_key(f)[:-4] + ".cpv" in have)]
             todo += new
             if end <= settled and gap > MAX_GAP:
-                if f"gap {name}" not in known if done else (start, end) == wins[-1]:  # report a gap once
-                    problems.append(f"{name}: NVR has no recording for {gap} of the window")
-                    remember(f"gap {name}")
+                if f"gap {seen}" not in known if done else day == days[-1]:  # report a gap once
+                    problems.append(f"{name}: NVR has no recording for {gap} of the chosen hours")
+                    remember(f"gap {seen}")
             elif end <= settled and not new:
-                remember(name)
+                remember(seen)
     if todo:
         log(f"{len(todo)} new recordings to upload")
     return problems + transfer(nvr, s3, cfg, todo)
@@ -501,26 +558,25 @@ def backup(nvr, s3, cfg, now, day=None, done=None):
 
 def show(nvr, cfg, today, day, probe):
     total = 0
-    for start, end in windows(cfg, today, day)[-1:]:
-        for cam in cfg["CAMERAS"]:
-            files = in_window(nvr.files(cam, start, end), start, end)
-            size = sum(f["size"] for f in files)
-            total += size
-            print(f"camera {cam:2d} {start:%Y-%m-%d}: {len(files)} files, {size / 1e9:.2f} GB, "
-                  f"missing {missing_time(files, start, end)}")
-            if probe and files:
-                f, t = files[0], time.monotonic()
-                print(f"downloading {f['path']} ({f['size'] / 1e6:.0f} MB)...", flush=True)
-                with nvr.open("/cgi-bin/RPC_Loadfile" + f["path"]) as r:
-                    s = Stream(r, f["size"], 0)
-                    try:
-                        while s.read(50_000_000):
-                            print(f"  {s.got / 1e6:.0f} MB after {time.monotonic() - t:.0f} s", flush=True)
-                    except OSError as e:
-                        raise OSError(f"{e} (after {s.got / 1e6:.0f} MB, {time.monotonic() - t:.0f} s)") from e
-                secs = time.monotonic() - t
-                print(f"OK: size matches, {secs:.0f} s, {f['size'] * 8 / 1e6 / secs:.0f} Mbps")
-                return
+    day = day or today - dt.timedelta(days=1)
+    for cam in cfg["CAMERAS"]:
+        files, gap = recordings(nvr, cfg, cam, day)
+        size = sum(f["size"] for f in files)
+        total += size
+        print(f"camera {cam:2d} {day}: {len(files)} files, {size / 1e9:.2f} GB, missing {gap}")
+        if probe and files:
+            f, t = files[0], time.monotonic()
+            print(f"downloading {f['path']} ({f['size'] / 1e6:.0f} MB)...", flush=True)
+            with nvr.open("/cgi-bin/RPC_Loadfile" + f["path"]) as r:
+                s = Stream(r, f["size"], 0)
+                try:
+                    while s.read(50_000_000):
+                        print(f"  {s.got / 1e6:.0f} MB after {time.monotonic() - t:.0f} s", flush=True)
+                except OSError as e:
+                    raise OSError(f"{e} (after {s.got / 1e6:.0f} MB, {time.monotonic() - t:.0f} s)") from e
+            secs = time.monotonic() - t
+            print(f"OK: size matches, {secs:.0f} s, {f['size'] * 8 / 1e6 / secs:.0f} Mbps")
+            return
     print(f"total {total / 1e9:.1f} GB")
 
 

@@ -1,7 +1,7 @@
 const $ = id => document.getElementById(id);
 const video = $("video");
-const HOURS = [9, 10, 11, 12, 13, 14, 15, 16, 17];
-let cameras = [], first, days = {}, range = [], day, open, files = [], loading = 0, opening = 0;
+const USUAL = [9, 10, 11, 12, 13, 14, 15, 16, 17];
+let cameras = [], hours = {}, first, days = {}, range = [], day, open, files = [], loading = 0, opening = 0;
 const links = new Map();  // "camera/day" -> {files, at}: video links, which stop working after 6 hours
 
 const make = (tag, props = {}, ...children) => {
@@ -95,29 +95,33 @@ async function load(alsoWait) {
 
 // ---- Calendar
 
+const wanted = c => hours[c] ?? USUAL;  // the hours .env asks for; other stored hours can still be opened
+const columns = ds => [...new Set(shownCameras().flatMap(c =>
+  [...wanted(c), ...ds.flatMap(d => [...days[d]?.[c]?.mp4 ?? [], ...days[d]?.[c]?.cpv ?? []])]))].sort((a, b) => a - b);
 const shownCameras = () => $("camera").value ? [Number($("camera").value)] : cameras;
 
 // "waiting": today, still being recorded and uploaded. "before": earlier than the first stored recording.
 function check(d) {
   const cams = shownCameras(), stored = cams.map(c => days[d]?.[c] ?? {mp4: [], cpv: [], size: 0});
-  const want = cams.length * HOURS.length;
-  const have = stored.reduce((n, s) => n + HOURS.filter(h => s.mp4.includes(h) || s.cpv.includes(h)).length, 0);
+  const want = cams.reduce((n, c) => n + wanted(c).length, 0);
+  const have = stored.reduce((n, s, i) => n + wanted(cams[i]).filter(h => s.mp4.includes(h) || s.cpv.includes(h)).length, 0);
   const state = d > today() ? "future" : have >= want ? "complete" : d === today() ? "waiting" : !first || d < first ? "before" : "incomplete";
   return {state, have, want, size: stored.reduce((n, s) => n + s.size, 0)};
 }
 
 const squareKind = (d, c, h, state) =>
-  days[d]?.[c]?.mp4.includes(h) ? "has" : days[d]?.[c]?.cpv.includes(h) ? "old" : state === "incomplete" ? "gone" : "idle";
+  days[d]?.[c]?.mp4.includes(h) ? "has" : days[d]?.[c]?.cpv.includes(h) ? "old" : !wanted(c).includes(h) ? "none" : state === "incomplete" ? "gone" : "idle";
 
-function picture(d, state) {
+function picture(d, state, hs) {
   const cams = shownCameras(), svg = document.createElementNS("http://www.w3.org/2000/svg", "svg"), paths = {};
-  const tall = 90 / cams.length;
+  const tall = 90 / cams.length, wide = 90 / hs.length;
   svg.setAttribute("viewBox", "0 0 89 89");
   svg.setAttribute("preserveAspectRatio", "none");
   svg.setAttribute("aria-hidden", "true");
-  cams.forEach((c, y) => HOURS.forEach((h, x) => {
+  cams.forEach((c, y) => hs.forEach((h, x) => {
     const kind = squareKind(d, c, h, state);
-    paths[kind] = (paths[kind] ?? "") + `M${x * 10} ${y * tall}h9v${tall - 1}h-9z`;
+    if (kind === "none") return;
+    paths[kind] = (paths[kind] ?? "") + `M${x * wide} ${y * tall}h${wide - 1}v${tall - 1}h${1 - wide}z`;
   }));
   for (const [kind, path] of Object.entries(paths)) {
     const p = document.createElementNS("http://www.w3.org/2000/svg", "path");
@@ -132,7 +136,7 @@ const LABEL = {complete: "Complete", future: "", before: ""};
 
 function draw() {
   const [from, to] = range, weeks = to >= addDays(from, 7), only = $("only").value;
-  const list = [];
+  const list = [], hs = columns(Object.keys(days));
   for (let d = from; d <= to; d = addDays(d, 1)) list.push({d, ...check(d)});
 
   $("period").textContent = wholeMonth(range) ? show(from, {month: "long", year: "numeric"})
@@ -152,7 +156,7 @@ function draw() {
     const number = weeks ? show(d, d.endsWith("-01") && !wholeMonth(range) ? {day: "numeric", month: "short"} : {day: "numeric"})
       : show(d, {weekday: "short", day: "numeric"});
     const b = make("button", {className: `day ${state}`, disabled: state === "future", onclick: () => { day = d; closeVideo(); draw(); }},
-      make("span", {}, make("b", {textContent: number}), make("small", {textContent: weeks && state === "complete" ? "" : label})), picture(d, state));
+      make("span", {}, make("b", {textContent: number}), make("small", {textContent: weeks && state === "complete" ? "" : label})), picture(d, state, hs));
     b.classList.toggle("off", only !== "all" && only !== state);
     b.setAttribute("aria-pressed", d === day);
     b.setAttribute("aria-label", `${show(d, {weekday: "long", day: "numeric", month: "long"})}, ${{before: "before backups began", waiting: `today, ${have} of ${want} hours so far`, complete: "complete", future: "not yet"}[state] ?? `incomplete, ${have} of ${want} hours`}`);
@@ -177,19 +181,20 @@ function drawSummary(list) {
 function drawDay() {
   $("day").hidden = !day;
   if (!day) return;
-  const {state, have, want, size: stored} = check(day), cams = shownCameras();
+  const {state, have, want, size: stored} = check(day), cams = shownCameras(), hs = columns([day]);
   $("day-title").textContent = show(day, {weekday: "long", day: "numeric", month: "long"});
   $("day-status").className = state;
-  const gone = cams.filter(c => HOURS.every(h => squareKind(day, c, h, state) === "gone"));
+  const gone = cams.filter(c => wanted(c).every(h => squareKind(day, c, h, state) === "gone"));
   $("day-status").textContent = {
     complete: `All ${want} hours are backed up, ${size(stored)}.`,
     waiting: `${have} of ${want} hours backed up so far. Finished hours are added during the day.`,
     before: "Backups had not started yet.",
   }[state] ?? (!have ? "Nothing was backed up." : `${count(want - have, "hour")} missing.${gone.length ? ` Nothing from ${gone.length === 1 ? "camera" : "cameras"} ${gone.join(", ")}.` : ""}`);
 
-  const head = make("tr", {}, make("th", {textContent: "Cam"}), ...HOURS.map(h => make("th", {scope: "col", textContent: h % 12 || 12, title: hourName(h)})));
-  const rows = cams.map(c => make("tr", {}, make("th", {scope: "row", textContent: c}), ...HOURS.map(h => {
+  const head = make("tr", {}, make("th", {textContent: "Cam"}), ...hs.map(h => make("th", {scope: "col", textContent: h % 12 || 12, title: hourName(h)})));
+  const rows = cams.map(c => make("tr", {}, make("th", {scope: "row", textContent: c}), ...hs.map(h => {
     const kind = squareKind(day, c, h, state), name = `Camera ${c}, ${hourName(h)}`;
+    if (kind === "none") return make("td");
     if (kind === "gone" || kind === "idle") return make("td", {}, make("i", {className: kind, title: `${name}: ${kind === "gone" ? "missing" : "not backed up yet"}`}));
     const b = make("button", {className: kind, title: name, onclick: () => choose(c, h)});
     b.setAttribute("aria-label", name);
@@ -219,17 +224,18 @@ async function linksFor(c, d) {
 
 const position = () => video.readyState ? video.currentTime : open?.offset ?? 0;
 
-// Keeps the same minute when only the camera changes, so an event can be followed
-async function choose(c, h, offset) {
+// at: the time of day to open, in seconds. Without it, keeps the same moment when only the camera changes, so an event
+// can be followed. An hour can be split into several recordings, so the time decides which one, then the hour.
+async function choose(c, h, at) {
   const d = day, mine = ++opening;
-  if (offset === undefined) offset = open && open.camera !== c && hourOf(open.file) === h ? position() : 0;
+  if (at === undefined && open && open.camera !== c && hourOf(open.file) === h) at = seconds(open.file.start) + position();
   try {
     const list = await linksFor(c, d);
     if (mine !== opening) return;
-    const f = list.find(f => hourOf(f) === h);
+    const exact = list.findLast(f => at >= seconds(f.start) && at < seconds(f.end)), f = exact ?? list.find(f => hourOf(f) === h);
     if (!f) throw new Error("This recording is no longer stored. Press Refresh.");
     files = list;
-    openFile(c, f, offset);
+    openFile(c, f, exact ? at - seconds(f.start) : 0);
   } catch (e) {
     if (mine !== opening || $("app").hidden) return;
     $("viewer").hidden = false;
@@ -240,11 +246,13 @@ async function choose(c, h, offset) {
 function openFile(c, f, offset) {
   open = {camera: c, file: f, offset};
   $("viewer").hidden = false;
-  $("title").textContent = `Camera ${c}, ${show(day, {day: "numeric", month: "long"})}, ${hourName(hourOf(f))}`;
+  const parts = files.filter(x => hourOf(x) === hourOf(f));
+  $("title").textContent = `Camera ${c}, ${show(day, {day: "numeric", month: "long"})}, ${
+    parts.length > 1 ? `${f.start.slice(0, 5)} to ${f.end.slice(0, 5)}` : hourName(hourOf(f))}`;
   $("clock").textContent = clock(seconds(f.start) + offset);
   $("download").href = f.download;
   $("download").textContent = `Download ${size(f.size)}`;
-  $("message").textContent = f.play ? "Press play to start. No video is downloaded before that."
+  $("message").textContent = f.play ? (parts.length > 1 ? `Part ${parts.indexOf(f) + 1} of ${parts.length} of this hour. ` : "") + "Press play to start. No video is downloaded before that."
     : "This recording is not converted to MP4, so it cannot be played here. You can download the original .cpv file.";
   video.hidden = !f.play;
   video.defaultPlaybackRate = Number($("speed").value);
@@ -274,7 +282,7 @@ video.onerror = () => {
   else unsupported();
 };
 
-const step = n => { const f = files[files.indexOf(open.file) + n]; if (f) choose(open.camera, hourOf(f), 0); };
+const step = n => { const f = files[files.indexOf(open.file) + n]; if (f) choose(open.camera, hourOf(f), seconds(f.start)); };
 $("prev").onclick = () => step(-1);
 $("next").onclick = () => step(1);
 $("speed").onchange = () => { video.defaultPlaybackRate = video.playbackRate = Number($("speed").value); };
@@ -284,7 +292,7 @@ $("jump").onsubmit = e => {
   if (!f) { $("message").textContent = `No recording at ${clock(t)}.`; return; }
   const offset = t - seconds(f.start);
   if (f === open.file && video.readyState) video.currentTime = offset;
-  else choose(open.camera, hourOf(f), offset);
+  else choose(open.camera, hourOf(f), t);
 };
 
 // ---- Page
@@ -309,7 +317,7 @@ async function start() {
 }
 
 function showCameras(r) {
-  ({cameras, first} = r);
+  ({cameras, first, hours} = r);
   const chosen = $("camera").value;
   $("camera").replaceChildren(make("option", {value: "", textContent: "All cameras"}), ...cameras.map(c => make("option", {value: c, textContent: `Camera ${c}`})));
   $("camera").value = cameras.includes(Number(chosen)) ? chosen : "";

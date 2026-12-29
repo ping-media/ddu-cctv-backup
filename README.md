@@ -1,7 +1,7 @@
 # CCTV backup
 
-Every 30 minutes, an office computer looks for finished 9:00 am to 6:00 pm recordings on the office NVR, from today and the
-last 3 days, and copies new ones to a private Backblaze B2 bucket. The NVR makes one file per hour, so each hour is uploaded
+Every 30 minutes, an office computer looks for finished recordings on the office NVR, from the hours chosen in `.env`
+(`HOURS`, and `HOURS_<camera>` for exceptions), today and the last `DAYS_BACK` days, and copies new ones to a private Backblaze B2 bucket. The NVR makes one file per hour, so each hour is uploaded
 after it ends. It only reads from the NVR; local recordings are never changed.
 
 Each recording is downloaded, converted to `.mp4` (the picture is copied, not re-encoded), uploaded, and removed from
@@ -20,14 +20,14 @@ No VPS, VPN or Docker needed.
 2. Install Python: open Command Prompt and run `winget install Python.Python.3.13`
 3. Double-click `windows\Setup.bat`. It installs what is needed, checks the NVR, and creates the background task. No window appears
    while it runs.
-4. In Windows power settings, while plugged in: sleep "Never" and closing the lid "Do nothing". Keep it plugged in.
-   Set the time zone to India.
+4. Keep it plugged in. Setup stops it from sleeping while plugged in, also with the lid closed; nothing uploads while
+   Windows is asleep or off. Set the time zone to India.
 
-**Update to a newer version:** when no backup is running, copy the new files over the old ones, keep your `.env`, and run
+**Update to a newer version:** when no backup is running (Setup refuses otherwise), copy the new files over the old ones, keep your `.env`, and run
 `windows\Setup.bat` again.
 
-**Everyday use:** open **CCTV Backup** on the desktop. It shows the progress of the current upload, including the automatic
-one, what is in Backblaze for the last 7 days, and the log. To upload by hand, pick a date and cameras and press Start upload.
+**Everyday use:** open **CCTV Backup** on the desktop (if the icon is deleted, the next check puts it back). It shows the progress of the current upload, including the automatic
+one, what is in Backblaze for today and the last `DAYS_BACK` days (at least 7), and the log. To upload by hand, pick a date and cameras and press Start upload.
 Files already in Backblaze are skipped; for today, only finished hours are uploaded. Closing the window does not stop an upload.
 While one upload runs, Add to queue lines up more; they run one after another. After Stop, the automatic
 backup starts again at its next check. To pause it, disable "CCTV Backup" in Windows Task Scheduler.

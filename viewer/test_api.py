@@ -1,5 +1,5 @@
 """Run: python3 viewer/test_api.py   (needs boto3; uses a fake bucket listing, never contacts Backblaze)"""
-import http.client, json, os, pathlib, sys, threading, time, unittest
+import http.client, io, json, os, pathlib, sys, threading, time, unittest
 from http.server import ThreadingHTTPServer
 from unittest import mock
 
@@ -28,6 +28,12 @@ class ApiTest(unittest.TestCase):
                 return {"Contents": [{"Key": k, "Size": 5} for k in found[:2]], "IsTruncated": len(found) > 2}
             return {"Contents": [{"Key": k, "Size": 5} for k in found]}
         self.client.list_objects_v2 = listing
+        self.hours = None
+
+        def get_object(Bucket, Key):
+            if self.hours is None: raise index.ClientError({"Error": {"Code": "NoSuchKey"}}, "GetObject")
+            return {"Body": io.BytesIO(json.dumps(self.hours).encode())}
+        self.client.get_object = get_object
         p = mock.patch("index.s3", return_value=self.client)
         p.start()
         self.addCleanup(p.stop)
@@ -74,7 +80,9 @@ class ApiTest(unittest.TestCase):
 
     def test_cameras_and_files(self):
         cookie = self.login()
-        self.assertEqual(self.call(cookie=cookie)[1], {"cameras": [2, 11], "first": "2026-12-25"})
+        self.assertEqual(self.call(cookie=cookie)[1], {"cameras": [2, 11], "first": "2026-12-25", "hours": {}})
+        self.hours = {"1": [8, 9, 18], "2": [9]}  # camera 1 has nothing stored yet
+        self.assertEqual(self.call(cookie=cookie)[1], {"cameras": [1, 2, 11], "first": "2026-12-25", "hours": self.hours})
         status, data, headers = self.call(query="?camera=2&date=2026-12-25", cookie=cookie)
         self.assertEqual((status, headers["Cache-Control"]), (200, "no-store"))
         f, original = data["files"]  # one entry per hour, the .mp4 if there is one

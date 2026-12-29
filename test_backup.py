@@ -54,6 +54,8 @@ class FakeNVR(BaseHTTPRequestHandler):
             return self.reply(200, b"x" * (SIZE - 1 if short else SIZE))
         if q["action"] == "factory.create": return self.reply(200, b"result=77\r\n")
         if q["action"] == "findFile": srv.finds, srv.day = srv.finds + 1, q["condition.StartTime"][:10]
+        if q["action"] == "findFile" and srv.day in srv.gone:  # as the real NVR answers for overwritten days
+            return self.reply(400, b"Error\r\nBad Request!\r\n")
         if q["action"] == "findNextFile":
             out = []
             for i, h in enumerate(h for h in range(8, 18) if h not in srv.skip):
@@ -65,7 +67,9 @@ class FakeNVR(BaseHTTPRequestHandler):
 
 
 class FakeS3:
-    def __init__(self): self.objects = {}
+    def __init__(self): self.objects, self.put = {}, []
+
+    def put_object(self, Bucket, Key, Body, ContentType): self.put.append((Key, json.loads(Body)))
 
     def upload_fileobj(self, stream, bucket, key, ExtraArgs):
         size = 0
@@ -80,7 +84,7 @@ class BackupTest(unittest.TestCase):
     def setUp(self):
         self.srv = ThreadingHTTPServer(("127.0.0.1", 0), FakeNVR)
         self.srv.refused = self.srv.downloads = self.srv.cut = 0
-        self.srv.skip, self.srv.now, self.srv.finds = (), NOW, 0
+        self.srv.skip, self.srv.now, self.srv.finds, self.srv.gone = (), NOW, 0, ()
         threading.Thread(target=self.srv.serve_forever, daemon=True).start()
         self.s3, self.cfg = FakeS3(), {**backup.DEFAULTS, "RATE_MBPS": "0", "CAMERAS": [1, 12], "B2_BUCKET": "b",
                                        "WORK_DIR": tempfile.mkdtemp()}
@@ -152,6 +156,15 @@ class BackupTest(unittest.TestCase):
         open(self.cfg["WORK_DIR"] + "/cctv-backup-work/old.cpv", "w").close()
         self.assertEqual(self.run_backup(), [])
 
+    def test_leftovers_that_cannot_be_removed_do_not_stop_the_backup(self):
+        stuck = self.cfg["WORK_DIR"] + "/cctv-backup-work"
+        os.mkdir(stuck)
+        real = shutil.rmtree
+        with mock.patch("backup.shutil.rmtree", lambda p, **kw: None if p == stuck else real(p, **kw)):
+            self.assertEqual(self.run_backup(), [])
+        self.assertEqual(os.listdir(self.cfg["WORK_DIR"]), ["cctv-backup-work"])
+        self.assertEqual(self.run_backup(day=dt.date(2026, 12, 10)), [])  # removable again: cleaned up, checked in tearDown
+
     def test_wrong_password_is_tried_once(self):
         with self.assertRaises(backup.AuthError): self.run_backup("wrong")
         self.assertEqual(self.srv.refused, 1)
@@ -193,6 +206,32 @@ class BackupTest(unittest.TestCase):
             self.assertEqual(check(26, 0, 30), [])       # the NVR found it after all
             self.assertEqual(len(self.s3.objects), 9 * 2 * 4)
 
+    def test_each_camera_has_its_own_hours(self):
+        self.cfg.update(HOURS="09:00-13:00,14:00-18:00", HOURS_1="08:00-09:30, 16:00-17:00")
+        stored = lambda cam: sorted(k[17:19] for k in self.s3.objects if k.startswith(cam))
+        self.srv.skip = (13,)  # outside the chosen hours, so not a problem
+        with tempfile.TemporaryDirectory() as d:
+            self.cfg["DAYS_BACK"] = "1"
+            self.assertEqual(self.run_backup(done=d + "/done"), [])
+            self.assertEqual(stored("cam01"), ["08", "09", "16"])
+            self.assertEqual(stored("cam12"), ["09", "10", "11", "12", "14", "15", "16", "17"])
+            self.assertEqual(self.s3.put, [("hours.json", {"1": [8, 9, 16], "12": [9, 10, 11, 12, 14, 15, 16, 17]})])
+            self.assertEqual(self.run_backup(done=d + "/done"), [])  # sees that both cameras are finished
+            self.srv.skip = (10,)
+            self.cfg["HOURS_1"] = "08:00-12:00"      # changed hours: the finished day is looked at again
+            problems = self.run_backup(done=d + "/done")
+            self.assertEqual(stored("cam01"), ["08", "09", "11", "16"])
+            self.assertEqual((len(problems), problems[0][:8], len(self.s3.put)), (1, "camera 1", 2))
+
+    def test_nothing_before_the_start_date(self):
+        self.cfg["START_DATE"] = "2026-12-24"
+        self.assertEqual(self.run_backup(), [])
+        self.assertEqual({k[6:16] for k in self.s3.objects}, {"2026-12-24"})
+
+    def test_bad_hours_are_refused(self):
+        for bad in ("9-13", "13:00-09:00", "09:00", "09:00-10:00-11:00", "09:00-13:00;14:00-18:00"):
+            with self.assertRaises(SystemExit): backup.spans({"HOURS_2": bad}, 2)
+
     def test_automatic_checks_do_not_repeat_a_failed_conversion(self):
         with tempfile.TemporaryDirectory() as d:
             self.convert.side_effect = RuntimeError("conversion failed")
@@ -200,6 +239,13 @@ class BackupTest(unittest.TestCase):
             self.srv.downloads = 0
             self.assertEqual(self.run_backup(done=d + "/done"), [])
             self.assertEqual(self.srv.downloads, 0)
+
+    def test_day_the_nvr_no_longer_has_is_not_retried(self):
+        self.srv.gone = ("2026-12-22",)
+        self.srv.finds = 0
+        problems = self.run_backup(day=dt.date(2026, 12, 22))
+        self.assertEqual((len(problems), self.srv.finds), (2, 2))
+        self.assertIn("no recording", problems[0])
 
     def test_bad_dates_and_cameras_are_refused(self):
         today = NOW.date()
@@ -327,6 +373,9 @@ class GuiTest(unittest.TestCase):
         a, b = "cam02/2026-12-25/09.00.00-10.00.00", "cam02/2026-12-25/10.00.00-11.00.00"
         counts = gui.count_files([a + ".cpv", a + ".mp4", b + ".cpv", "other/file"])
         self.assertEqual(counts, {(2, "2026-12-25"): (1, 1)})
+        self.assertEqual(gui.count_files([a + ".mp4", b + ".mp4"], {2: [10]}), {(2, "2026-12-25"): (1, 0)})
+        split = ["cam01/2026-12-12/08.00.00-08.20.54.mp4", "cam01/2026-12-12/08.20.54-09.00.00.mp4"]
+        self.assertEqual(gui.count_files(split), {(1, "2026-12-12"): (1, 0)})
         self.assertEqual([gui.cell(c, 9) for c in ((9, 0), (1, 1), (0, 0))], ["OK", "1 of 9 (1 old)", "-"])
 
 

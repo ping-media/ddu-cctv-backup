@@ -12,7 +12,7 @@ import backup
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 CONFIG, STATUS, LOG, QUEUE = (os.path.join(HERE, n) for n in (".env", "status.json", "backup.log", "queue"))
-DAYS = 7
+DAYS = 7  # the table shows at least this many, and every day the automatic backup covers
 HIDDEN = {"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt" else {}
 
 
@@ -59,12 +59,16 @@ def describe(s):
     return f"Uploading file {s['file']} of {s['files']}", "\n".join(([s["job"].capitalize()] if s.get("job") else []) + (lines or ["Converting to MP4"])), 100 * done / s["files"]
 
 
-def count_files(keys):
-    """{(camera, day): (mp4 count, hours stored only as .cpv)}"""
+def count_files(keys, wanted=None):
+    """{(camera, day): (hours stored as mp4, hours stored only as .cpv)}; with wanted {camera: hours}, only those hours count"""
     hours = {"mp4": set(), "cpv": set()}
     for k in keys:
         if m := re.fullmatch(r"cam(\d+)/([\d-]{10})/([\d.]+-[\d.]+)\.(mp4|cpv)", k):
-            hours[m[4]].add((int(m[1]), m[2], m[3]))
+            # files can start a few seconds before or after the hour, so go by the middle of the recording
+            a, b = (int(t[:2]) * 60 + int(t[3:5]) for t in m[3].split("-"))
+            hour = (a + (b if b > a else b + 1440)) // 120
+            if wanted is None or hour in wanted.get(int(m[1]), ()):
+                hours[m[4]].add((int(m[1]), m[2], hour))  # an hour split into two files counts once
     mp4 = Counter(h[:2] for h in hours["mp4"])
     old = Counter(h[:2] for h in hours["cpv"] - hours["mp4"])
     return {k: (mp4[k], old[k]) for k in mp4 | old}
@@ -104,6 +108,8 @@ class App:
         self.root, self.cfg = root, backup.load_config(CONFIG)
         self.process, self.started, self.log_seen, self.results, self.was_alive = None, 0, None, queue.Queue(), False
         self.waiting, self.kicked = [], None
+        self.hours = {c: backup.clock_hours(self.cfg, c) for c in self.cfg["CAMERAS"]}
+        self.days = max(DAYS, int(self.cfg["DAYS_BACK"]) + 1)
         root.title("CCTV Backup")
         root.minsize(760, 640)
         page = ttk.Frame(root, padding=14)
@@ -131,7 +137,7 @@ class App:
         row.pack(fill="x")
         ttk.Label(row, text="Date").pack(side="left")
         today = dt.date.today()
-        self.date = ttk.Combobox(row, width=14, values=[str(today - dt.timedelta(days=n)) for n in range(15)])
+        self.date = ttk.Combobox(row, width=14, values=[str(today - dt.timedelta(days=n)) for n in range(self.days)])
         self.date.set(str(today - dt.timedelta(days=1)))
         self.date.pack(side="left", padx=8)
         self.start_button = ttk.Button(row, text="Start upload", command=self.start)
@@ -152,16 +158,20 @@ class App:
         self.queue_list.pack(side="left", fill="x", expand=True)
         ttk.Button(self.queue_box, text="Remove", command=self.remove_waiting).pack(side="left", anchor="n", padx=(8, 0))
 
-        box = ttk.LabelFrame(page, text=f"In Backblaze, last {DAYS} days", padding=10)
+        box = ttk.LabelFrame(page, text=f"In Backblaze, today and the {self.days - 1} days before", padding=10)
         box.grid(sticky="ew")
         box.columnconfigure(0, weight=1)
-        self.table = ttk.Treeview(box, show="headings", height=len(self.cameras), selectmode="none",
-                                  columns=["camera"] + [str(n) for n in range(DAYS)])
+        self.table = ttk.Treeview(box, show="headings", height=7, selectmode="none",
+                                  columns=["date"] + [str(c) for c in self.cameras])  # one row per day: scrolls down
         self.table.grid(columnspan=2, sticky="ew")
-        self.table.heading("camera", text="Camera")
-        self.table.column("camera", width=70, anchor="center")
-        for n in range(DAYS):
-            self.table.column(str(n), width=90, anchor="center")
+        self.table.heading("date", text="Date")
+        self.table.column("date", width=80, anchor="center")
+        for c in self.cameras:
+            self.table.heading(str(c), text=f"Cam {c}")
+            self.table.column(str(c), width=62, anchor="center")
+        bar = ttk.Scrollbar(box, command=self.table.yview)
+        bar.grid(row=0, column=2, sticky="ns")
+        self.table.configure(yscrollcommand=bar.set)
         self.note = ttk.Label(box)
         self.note.grid(row=1, column=0, sticky="w", pady=(6, 0))
         self.refresh_button = ttk.Button(box, text="Refresh", command=self.refresh)
@@ -169,14 +179,22 @@ class App:
 
         box = ttk.LabelFrame(page, text="Log", padding=10)
         box.grid(sticky="nsew", pady=(12, 0))
-        self.log = tk.Text(box, height=8, wrap="none", state="disabled", font="TkFixedFont")
+        self.wrap = tk.BooleanVar(value=True)
+        ttk.Checkbutton(box, text="Wrap long lines", variable=self.wrap, command=self.wrap_log).pack(anchor="w")
+        self.log = tk.Text(box, height=8, wrap="word", state="disabled", font="TkFixedFont")
         scroll = ttk.Scrollbar(box, command=self.log.yview)
-        self.log.configure(yscrollcommand=scroll.set)
+        sideways = ttk.Scrollbar(box, orient="horizontal", command=self.log.xview)  # for when lines are not wrapped
+        self.log.configure(yscrollcommand=scroll.set, xscrollcommand=sideways.set)
         scroll.pack(side="right", fill="y")
+        sideways.pack(side="bottom", fill="x")
         self.log.pack(fill="both", expand=True)
 
         self.refresh()
         self.tick_clock()
+
+    def wrap_log(self):
+        self.log.configure(wrap="word" if self.wrap.get() else "none")
+        self.log.see("end")
 
     def start_worker(self):
         self.started = time.time()
@@ -236,16 +254,17 @@ class App:
         self.refresh_button.state(["disabled"])
         self.note["text"] = "Checking Backblaze..."
         today = dt.date.today()
-        days = [today - dt.timedelta(days=n) for n in range(DAYS)]
+        days = [today - dt.timedelta(days=n) for n in range(self.days)]
 
         def work():
             try:
                 s3 = backup.storage(self.cfg)
                 keys = []
-                for c in self.cameras:  # a week is ~130 files, far below the 1000 returned by one call
-                    r = s3.list_objects_v2(Bucket=self.cfg["B2_BUCKET"], Prefix=f"cam{c:02d}/", StartAfter=f"cam{c:02d}/{days[-1]}")
-                    keys += [o["Key"] for o in r.get("Contents", [])]
-                self.results.put((days, count_files(keys), None))
+                for c in self.cameras:
+                    for r in s3.get_paginator("list_objects_v2").paginate(
+                            Bucket=self.cfg["B2_BUCKET"], Prefix=f"cam{c:02d}/", StartAfter=f"cam{c:02d}/{days[-1]}"):
+                        keys += [o["Key"] for o in r.get("Contents", [])]
+                self.results.put((days, count_files(keys, self.hours), None))
             except (Exception, SystemExit) as e:  # SystemExit: a setting is missing
                 self.results.put((days, {}, str(e)))
             self.results.put(next_check())
@@ -256,13 +275,10 @@ class App:
         if error:
             self.note["text"] = f"Could not read Backblaze: {error[:100]}"
             return
-        expected = int(self.cfg["END"][:2]) - int(self.cfg["START"][:2])
-        for n, d in enumerate(days):
-            self.table.heading(str(n), text=f"{d:%d %b}")
         self.table.delete(*self.table.get_children())
-        for c in self.cameras:
-            self.table.insert("", "end", values=[c] + [cell(counts.get((c, str(d)), (0, 0)), expected) for d in days])
-        self.note["text"] = f"OK = all {expected} hours. \"old\" = still .cpv, not MP4. Checked {dt.datetime.now():%H:%M}."
+        for d in days:
+            self.table.insert("", "end", values=[f"{d:%d %b}"] + [cell(counts.get((c, str(d)), (0, 0)), len(self.hours[c])) for c in self.cameras])
+        self.note["text"] = f"OK = all hours chosen in .env. \"old\" = still .cpv, not MP4. Checked {dt.datetime.now():%H:%M}."
 
     def show(self):
         s = read_status()
