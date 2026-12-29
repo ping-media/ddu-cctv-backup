@@ -2,7 +2,7 @@
 """The CCTV Backup window: start or stop an upload, see its progress, and see what is already in Backblaze.
 
 It only starts backup.py and shows what that reports, so an upload goes on when this window is closed,
-and the nightly run shows up here too.
+and the automatic backup shows up here too.
 """
 import csv, datetime as dt, json, os, queue, re, subprocess, sys, threading, time, tkinter as tk
 from collections import Counter
@@ -89,14 +89,14 @@ def tail(path, size=20_000):
         return ""
 
 
-def next_nightly():
+def next_check():
     try:
         out = subprocess.run(["schtasks", "/query", "/tn", "CCTV Backup", "/fo", "csv", "/nh"], stdin=subprocess.DEVNULL,
                              capture_output=True, text=True, timeout=20, **HIDDEN)
         row = next(csv.reader(out.stdout.strip().splitlines()), None)
     except (OSError, subprocess.TimeoutExpired):
         return ""
-    return f"Next automatic run: {row[1]}" if out.returncode == 0 and row else "The nightly backup is not set up. Run Setup.bat."
+    return f"Checks for new recordings every 30 minutes. Next check: {row[1]}" if out.returncode == 0 and row else "The automatic backup is not set up. Run Setup.bat."
 
 
 class App:
@@ -120,8 +120,8 @@ class App:
         self.detail.grid(sticky="w", pady=4)
         self.bar = ttk.Progressbar(box, maximum=100)
         self.bar.grid(sticky="ew", pady=4)
-        self.nightly = ttk.Label(box)
-        self.nightly.grid(sticky="w")
+        self.automatic = ttk.Label(box)
+        self.automatic.grid(sticky="w")
         self.stop_button = ttk.Button(box, text="Stop", command=self.stop)
         self.stop_button.grid(row=0, column=1, rowspan=2, padx=(10, 0))
 
@@ -226,7 +226,7 @@ class App:
         self.show()
 
     def stop(self):
-        if messagebox.askyesno("CCTV Backup", "Stop the upload and clear the waiting list? Finished files are kept."):
+        if messagebox.askyesno("CCTV Backup", "Stop the upload and clear the waiting list? Finished files are kept.\n\nThe automatic backup starts again at its next check, within 30 minutes."):
             for path, _, _ in backup.jobs(QUEUE):
                 backup.remove(path)
             open(STATUS + ".stop", "w").close()
@@ -248,7 +248,7 @@ class App:
                 self.results.put((days, count_files(keys), None))
             except (Exception, SystemExit) as e:  # SystemExit: a setting is missing
                 self.results.put((days, {}, str(e)))
-            self.results.put(next_nightly())
+            self.results.put(next_check())
         threading.Thread(target=work, daemon=True).start()
 
     def show_table(self, days, counts, error):
@@ -292,7 +292,7 @@ class App:
         while not self.results.empty():
             r = self.results.get()
             if isinstance(r, str):
-                self.nightly["text"] = r
+                self.automatic["text"] = r
             else:
                 self.show_table(*r)
         self.show()

@@ -97,7 +97,7 @@ async function load(alsoWait) {
 
 const shownCameras = () => $("camera").value ? [Number($("camera").value)] : cameras;
 
-// "waiting": that day's backup only starts after midnight. "before": earlier than the first stored recording.
+// "waiting": today, still being recorded and uploaded. "before": earlier than the first stored recording.
 function check(d) {
   const cams = shownCameras(), stored = cams.map(c => days[d]?.[c] ?? {mp4: [], cpv: [], size: 0});
   const want = cams.length * HOURS.length;
@@ -128,7 +128,7 @@ function picture(d, state) {
   return svg;
 }
 
-const LABEL = {complete: "Complete", waiting: "Tonight", future: "", before: ""};
+const LABEL = {complete: "Complete", future: "", before: ""};
 
 function draw() {
   const [from, to] = range, weeks = to >= addDays(from, 7), only = $("only").value;
@@ -155,7 +155,7 @@ function draw() {
       make("span", {}, make("b", {textContent: number}), make("small", {textContent: weeks && state === "complete" ? "" : label})), picture(d, state));
     b.classList.toggle("off", only !== "all" && only !== state);
     b.setAttribute("aria-pressed", d === day);
-    b.setAttribute("aria-label", `${show(d, {weekday: "long", day: "numeric", month: "long"})}, ${{before: "before backups began", waiting: "backs up tonight", complete: "complete", future: "not yet"}[state] ?? `incomplete, ${have} of ${want} hours`}`);
+    b.setAttribute("aria-label", `${show(d, {weekday: "long", day: "numeric", month: "long"})}, ${{before: "before backups began", waiting: `today, ${have} of ${want} hours so far`, complete: "complete", future: "not yet"}[state] ?? `incomplete, ${have} of ${want} hours`}`);
     calendar.append(b);
   }
   drawSummary(list);
@@ -167,7 +167,7 @@ function drawSummary(list) {
   const missing = bad.reduce((n, x) => n + x.want - x.have, 0), stored = list.reduce((n, x) => n + x.size, 0);
   const names = bad.length <= 3 ? bad.map(x => show(x.d, {day: "numeric", month: "long"})).join(" and ") : "";
   $("summary").textContent = !complete.length && !bad.length
-    ? list.some(x => x.state === "waiting") ? "Today’s recordings are backed up after midnight." : "No backups in these dates."
+    ? list.some(x => x.state === "waiting") ? "Today’s recordings are added during the day." : "No backups in these dates."
     : !bad.length ? `${complete.length === 1 ? "1 day is" : `All ${complete.length} days are`} fully backed up, ${size(stored)} in total.`
     : `${complete.length ? `${count(complete.length, "day")} complete. ` : ""}${count(missing, "hour")} missing ${names ? `on ${names}` : `across ${bad.length} days`}.`;
 }
@@ -183,7 +183,7 @@ function drawDay() {
   const gone = cams.filter(c => HOURS.every(h => squareKind(day, c, h, state) === "gone"));
   $("day-status").textContent = {
     complete: `All ${want} hours are backed up, ${size(stored)}.`,
-    waiting: "This day is backed up after midnight.",
+    waiting: `${have} of ${want} hours backed up so far. Finished hours are added during the day.`,
     before: "Backups had not started yet.",
   }[state] ?? (!have ? "Nothing was backed up." : `${count(want - have, "hour")} missing.${gone.length ? ` Nothing from ${gone.length === 1 ? "camera" : "cameras"} ${gone.join(", ")}.` : ""}`);
 

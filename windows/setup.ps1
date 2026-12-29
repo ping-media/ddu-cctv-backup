@@ -3,12 +3,12 @@ param([string]$RegisterFor)
 $ErrorActionPreference = 'Stop'
 $root = Split-Path $PSScriptRoot -Parent
 
-if ($RegisterFor) {   # second, administrator part: create the nightly task
+if ($RegisterFor) {   # second, administrator part: create the background task
     try {
         $action = New-ScheduledTaskAction -Execute "$env:SystemRoot\System32\cmd.exe" `
-            -Argument "/d /c `"`"$PSScriptRoot\nightly.bat`"`"" -WorkingDirectory $root
-        $trigger = New-ScheduledTaskTrigger -Daily -At '00:15'
-        # S4U: runs even when nobody is signed in, without storing the Windows password
+            -Argument "/d /c `"`"$PSScriptRoot\background.bat`"`"" -WorkingDirectory $root
+        $trigger = New-ScheduledTaskTrigger -Once -At (Get-Date).Date -RepetitionInterval (New-TimeSpan -Minutes 30)   # no end
+        # S4U: runs with no window, even when nobody is signed in, without storing the Windows password
         $who = New-ScheduledTaskPrincipal -UserId $RegisterFor -LogonType S4U -RunLevel Limited
         $settings = New-ScheduledTaskSettingsSet -WakeToRun -StartWhenAvailable -AllowStartIfOnBatteries `
             -DontStopIfGoingOnBatteries -MultipleInstances IgnoreNew -ExecutionTimeLimit (New-TimeSpan -Days 3)
@@ -28,7 +28,7 @@ if (-not (Get-Command py -ErrorAction SilentlyContinue)) {
     exit 1
 }
 $me = [Security.Principal.WindowsIdentity]::GetCurrent().Name
-# The nightly task runs these files and .env holds passwords, so allow only
+# The background task runs these files and .env holds passwords, so allow only
 # this user, Administrators (S-1-5-32-544) and SYSTEM (S-1-5-18), before anything is installed or elevated.
 & icacls $root /inheritance:r /grant:r "${me}:(OI)(CI)F" '*S-1-5-32-544:(OI)(CI)F' '*S-1-5-18:(OI)(CI)F' /Q | Out-Null
 if ($LASTEXITCODE) { throw "Could not protect the folder $root" }
@@ -53,10 +53,10 @@ Write-Host 'Checking the NVR login and recordings (about 30 seconds)...'
 & $python "$root\backup.py" --config "$root\.env" --list
 if ($LASTEXITCODE) { throw 'The NVR check failed. Fix .env, then run Setup again.' }
 
-Write-Host 'Windows will now ask for permission to create the nightly task.'
+Write-Host 'Windows will now ask for permission to create the background task.'
 $arguments = "-NoProfile -ExecutionPolicy Bypass -File `"$PSCommandPath`" -RegisterFor `"$me`""
 $p = Start-Process powershell -Verb RunAs -Wait -PassThru -ArgumentList $arguments
-if ($p.ExitCode) { throw 'The nightly task was not created.' }
+if ($p.ExitCode) { throw 'The background task was not created.' }
 
 $shortcut = (New-Object -ComObject WScript.Shell).CreateShortcut("$([Environment]::GetFolderPath('Desktop'))\CCTV Backup.lnk")
 $shortcut.TargetPath = "$root\.venv\Scripts\pythonw.exe"   # pythonw: no black window behind it
@@ -64,4 +64,4 @@ $shortcut.Arguments = "`"$root\gui.py`""
 $shortcut.WorkingDirectory = $root
 $shortcut.IconLocation = "$env:SystemRoot\System32\imageres.dll,18"
 $shortcut.Save()
-Write-Host 'Done. The backup runs every night at 00:15. Open "CCTV Backup" on the desktop to see it or to upload by hand.' -ForegroundColor Green
+Write-Host 'Done. The backup now checks for new recordings every 30 minutes, in the background. Open "CCTV Backup" on the desktop to see it or to upload by hand.' -ForegroundColor Green

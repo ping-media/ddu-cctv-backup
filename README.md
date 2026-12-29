@@ -1,8 +1,8 @@
 # CCTV backup
 
-Every night at 00:15 India time, an office computer (or a VPS) copies the previous day's 9:00 am to 6:00 pm recordings from
-the office NVR to a private Backblaze B2 bucket. It also re-checks the 2 days before that and uploads anything missing. It only
-reads from the NVR; local recordings are never changed.
+Every 30 minutes, an office computer looks for finished 9:00 am to 6:00 pm recordings on the office NVR, from today and the
+last 3 days, and copies new ones to a private Backblaze B2 bucket. The NVR makes one file per hour, so each hour is uploaded
+after it ends. It only reads from the NVR; local recordings are never changed.
 
 Each recording is downloaded, converted to `.mp4` (the picture is copied, not re-encoded), uploaded, and removed from
 the computer. Files are stored as `cam01/2026-12-24/09.00.00-10.00.00.mp4`. If a conversion fails, the original `.cpv`
@@ -18,20 +18,25 @@ No VPS, VPN or Docker needed.
    `C:\Users\<your name>\cctv-backup`; Setup refuses other places, where other accounts could change it. If you used a USB drive, delete
    the copy on it afterwards: `.env` holds passwords.
 2. Install Python: open Command Prompt and run `winget install Python.Python.3.13`
-3. Double-click `windows\Setup.bat`. It installs what is needed, checks the NVR, and creates the nightly task.
+3. Double-click `windows\Setup.bat`. It installs what is needed, checks the NVR, and creates the background task. No window appears
+   while it runs.
 4. In Windows power settings, while plugged in: sleep "Never" and closing the lid "Do nothing". Keep it plugged in.
    Set the time zone to India.
 
 **Update to a newer version:** when no backup is running, copy the new files over the old ones, keep your `.env`, and run
 `windows\Setup.bat` again.
 
-**Everyday use:** open **CCTV Backup** on the desktop. It shows the progress of the current upload, including the nightly
+**Everyday use:** open **CCTV Backup** on the desktop. It shows the progress of the current upload, including the automatic
 one, what is in Backblaze for the last 7 days, and the log. To upload by hand, pick a date and cameras and press Start upload.
 Files already in Backblaze are skipped; for today, only finished hours are uploaded. Closing the window does not stop an upload.
-While one upload runs, Add to queue lines up more; they run one after another. If the nightly backup is due meanwhile, it
-waits for its turn.
+While one upload runs, Add to queue lines up more; they run one after another. After Stop, the automatic
+backup starts again at its next check. To pause it, disable "CCTV Backup" in Windows Task Scheduler.
 
-If the laptop was off at 00:15, the backup starts when it is next on, and may then use up to 40 Mbps in office hours.
+If the laptop was off, it catches up on up to 3 days when it is next on. Uploads run in office hours and may use up to 40 Mbps;
+lower `RATE_MBPS` in `.env` if the internet feels slow. Install it on one computer only, or both upload the same files.
+
+If the NVR refuses the login, the automatic backup waits a day before trying again, so it cannot lock the account. It continues
+at the next check after `.env` is changed.
 
 ## Backblaze B2
 
@@ -81,7 +86,7 @@ hours; until then anyone who has the link can open that video, so do not share l
 
 Videos are H.265: use a recent Chrome, Edge or Safari. If the picture stays black, download the file and use VLC.
 
-# Alternative: VPS
+# Alternative: VPS (runs once a night, for the last 3 days)
 
 ## 1. Test from an office computer (no Backblaze account needed)
 

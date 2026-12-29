@@ -53,7 +53,7 @@ class FakeNVR(BaseHTTPRequestHandler):
             srv.cut -= 1
             return self.reply(200, b"x" * (SIZE - 1 if short else SIZE))
         if q["action"] == "factory.create": return self.reply(200, b"result=77\r\n")
-        if q["action"] == "findFile": srv.day = q["condition.StartTime"][:10]
+        if q["action"] == "findFile": srv.finds, srv.day = srv.finds + 1, q["condition.StartTime"][:10]
         if q["action"] == "findNextFile":
             out = []
             for i, h in enumerate(h for h in range(8, 18) if h not in srv.skip):
@@ -61,7 +61,7 @@ class FakeNVR(BaseHTTPRequestHandler):
                     "StartTime": f"{srv.day} {h:02d}:00:07", "EndTime": f"{srv.day} {h + 1:02d}:00:07", "Length": SIZE,
                     "FilePath": f"/mnt/dvr/{srv.day}/{h}[R][0@0][0].cpv", "VideoStream": "Main"}.items()]
             return self.reply(200, "\r\n".join(["found=9"] + out).encode())
-        self.reply(200, b"OK\r\n")
+        self.reply(200, f"result={srv.now}\r\n".encode() if q["action"] == "getCurrentTime" else b"OK\r\n")
 
 
 class FakeS3:
@@ -80,7 +80,7 @@ class BackupTest(unittest.TestCase):
     def setUp(self):
         self.srv = ThreadingHTTPServer(("127.0.0.1", 0), FakeNVR)
         self.srv.refused = self.srv.downloads = self.srv.cut = 0
-        self.srv.skip = ()
+        self.srv.skip, self.srv.now, self.srv.finds = (), NOW, 0
         threading.Thread(target=self.srv.serve_forever, daemon=True).start()
         self.s3, self.cfg = FakeS3(), {**backup.DEFAULTS, "RATE_MBPS": "0", "CAMERAS": [1, 12], "B2_BUCKET": "b",
                                        "WORK_DIR": tempfile.mkdtemp()}
@@ -94,9 +94,9 @@ class BackupTest(unittest.TestCase):
         self.srv.shutdown()
         self.srv.server_close()
 
-    def run_backup(self, password='p"a=s#s', now=NOW, day=None):
+    def run_backup(self, password='p"a=s#s', now=NOW, day=None, done=None):
         nvr = backup.NVR(f"http://127.0.0.1:{self.srv.server_port}", "admin", password)
-        return backup.backup(nvr, self.s3, self.cfg, now, day)
+        return backup.backup(nvr, self.s3, self.cfg, now, day, done)
 
     def test_nine_files_per_camera_per_day_then_nothing_left(self):
         self.assertEqual(self.run_backup(), [])
@@ -172,6 +172,35 @@ class BackupTest(unittest.TestCase):
         self.assertEqual(self.run_backup(now=now, day=now.date()), [])
         self.assertEqual(sorted(k[17:19] for k in self.s3.objects if k.startswith("cam01")), ["09", "10", "11"])
 
+    def test_automatic_checks_follow_the_day(self):
+        with tempfile.TemporaryDirectory() as d:
+            check = lambda *t: self.run_backup(now=dt.datetime(2026, 12, *t), done=d + "/done")
+            self.assertEqual(check(25, 8, 30), [])   # before 9: only the 3 days before
+            self.assertEqual(len(self.s3.objects), 9 * 2 * 3)
+            self.assertEqual(check(25, 9, 30), [])   # 9-10 is still being recorded
+            self.assertEqual(len(self.s3.objects), 54)
+            self.assertEqual(check(25, 10, 30), [])
+            self.assertEqual(sorted(k for k in self.s3.objects if "12-25" in k),
+                             ["cam01/2026-12-25/09.00.07-10.00.07.mp4", "cam12/2026-12-25/09.00.07-10.00.07.mp4"])
+            self.srv.finds = self.srv.downloads = 0
+            self.assertEqual(check(25, 11, 0), [])   # finished days are not asked for again, only today's 2 cameras
+            self.assertEqual((self.srv.finds, self.srv.downloads), (2, 0))
+            self.srv.skip = (15,)
+            self.assertEqual(check(25, 17, 30), [])
+            self.assertEqual(len(check(25, 18, 30)), 2)  # one missing hour per camera, reported when the day is over
+            self.assertEqual(check(25, 19, 0), [])       # and only once
+            self.srv.skip = ()
+            self.assertEqual(check(26, 0, 30), [])       # the NVR found it after all
+            self.assertEqual(len(self.s3.objects), 9 * 2 * 4)
+
+    def test_automatic_checks_do_not_repeat_a_failed_conversion(self):
+        with tempfile.TemporaryDirectory() as d:
+            self.convert.side_effect = RuntimeError("conversion failed")
+            self.assertEqual(len(self.run_backup(done=d + "/done")), 54)
+            self.srv.downloads = 0
+            self.assertEqual(self.run_backup(done=d + "/done"), [])
+            self.assertEqual(self.srv.downloads, 0)
+
     def test_bad_dates_and_cameras_are_refused(self):
         today = NOW.date()
         self.assertEqual(backup.parse_day("yesterday", today), dt.date(2026, 12, 24))
@@ -220,7 +249,7 @@ class BackupTest(unittest.TestCase):
             self.assertEqual(self.run_main(d), "complete")
             self.assertEqual({k[:16] for k in self.s3.objects}, {"cam01/2026-12-10", "cam12/2026-12-11"})
             backup.add_job(d + "/queue", dt.date(2026, 12, 12), [1])
-            self.assertEqual(self.run_main(d, "--nightly"), "complete")  # 3 days x 2 cameras, then the queue
+            self.assertEqual(self.run_main(d, "--auto"), "complete")  # 3 days x 2 cameras, then the queue
             self.assertEqual(len(self.s3.objects), 9 * (2 + 3 * 2 + 1))
 
     def test_wrong_password_is_tried_once_for_the_whole_queue(self):
@@ -229,14 +258,27 @@ class BackupTest(unittest.TestCase):
             self.assertEqual(self.run_main(d, password="wrong"), "problems")
             self.assertEqual(self.srv.refused, 1)
 
-    def test_scheduled_run_waits_for_its_turn(self):
-        with tempfile.NamedTemporaryFile() as f, mock.patch("backup.LOCK_WAIT", 0.05):
+    def test_wrong_password_pauses_automatic_checks_until_env_changes(self):
+        with tempfile.TemporaryDirectory() as d:
+            self.assertEqual(self.run_main(d, "--auto", password="wrong"), "problems")
+            real = os.path.getmtime
+            unchanged = lambda p: real(p) - (1000 if p.endswith(".env") else 0)  # run_main writes .env anew
+            with mock.patch("backup.os.path.getmtime", unchanged):
+                self.run_main(d, "--auto", password="wrong")
+                self.assertEqual(self.srv.refused, 1)
+                with mock.patch("backup.REFUSED_WAIT", 0): self.run_main(d, "--auto", password="wrong")
+                self.assertEqual(self.srv.refused, 2)
+            self.assertEqual(self.run_main(d, "--auto"), "complete")
+            self.assertFalse(os.path.exists(d + "/.env.refused"))
+
+    def test_only_one_backup_at_a_time(self):
+        with tempfile.NamedTemporaryFile() as f:
             first = backup.lock_or_exit(f.name)
-            with self.assertRaises(SystemExit): backup.lock_or_exit(f.name)
-            threading.Timer(0.3, first.close).start()
-            t = backup.time.monotonic()
-            backup.lock_or_exit(f.name, wait=True).close()
-            self.assertGreater(backup.time.monotonic() - t, 0.2)
+            for quiet, code in ((False, "Another backup is still running"), (True, 0)):
+                with self.assertRaises(SystemExit) as e: backup.lock_or_exit(f.name, quiet)
+                self.assertEqual(e.exception.code, code)
+            first.close()
+            backup.lock_or_exit(f.name).close()
 
     def test_config_saved_by_notepad(self):
         with tempfile.TemporaryDirectory() as d:
