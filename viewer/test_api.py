@@ -1,5 +1,5 @@
 """Run: python3 viewer/test_api.py   (needs boto3; uses a fake bucket listing, never contacts Backblaze)"""
-import http.client, io, json, os, pathlib, sys, threading, time, unittest
+import datetime as dt, http.client, io, json, os, pathlib, sys, threading, time, unittest
 from http.server import ThreadingHTTPServer
 from unittest import mock
 
@@ -27,7 +27,13 @@ class ApiTest(unittest.TestCase):
             if Prefix.count("/") == 1:  # whole camera: two at a time, to test long lists
                 return {"Contents": [{"Key": k, "Size": 5} for k in found[:2]], "IsTruncated": len(found) > 2}
             return {"Contents": [{"Key": k, "Size": 5} for k in found]}
-        self.client.list_objects_v2 = listing
+
+        def timed(**kw):  # later in KEYS means uploaded later
+            r = listing(**kw)
+            for o in r.get("Contents", []):
+                o["LastModified"] = dt.datetime(2026, 12, 31, 5, KEYS.index(o["Key"]), tzinfo=dt.timezone.utc)
+            return r
+        self.client.list_objects_v2 = timed
         self.hours = None
 
         def get_object(Bucket, Key):
@@ -105,6 +111,16 @@ class ApiTest(unittest.TestCase):
         for query in ("?from=2026-12-01", "?from=2026-12-02&to=2026-12-01", "?from=2020-01-01&to=2026-12-01", "?from=2026-02-30&to=2026-03-01"):
             self.assertEqual(self.call(query=query, cookie=cookie)[0], 400, query)
         self.assertEqual(self.call(query="?from=2026-12-01&to=2026-12-02")[0], 401)
+
+    def test_last_upload(self):
+        cookie = self.login()
+        KEYS.append("cam02/2026-12-20/08.00.00-09.00.00.mp4")  # an old day, uploaded last
+        self.addCleanup(KEYS.pop)
+        self.assertEqual(self.call(query="?latest=1", cookie=cookie)[1], {"latest": {
+            "at": "2026-12-31T05:04:00+00:00", "camera": 2, "date": "2026-12-20", "start": "08:00"}})
+        self.assertEqual(self.call(query="?latest=1")[0], 401)
+        with mock.patch.object(index, "cameras", return_value=[]):
+            self.assertEqual(self.call(query="?latest=1", cookie=cookie)[1], {"latest": None})
 
     def test_bad_camera_or_date(self):
         cookie = self.login()

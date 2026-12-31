@@ -309,10 +309,21 @@ $("filters").onsubmit = e => e.preventDefault();
 $("earlier").onclick = () => shift(-1);
 $("later").onclick = () => shift(1);
 
+async function showLast() {
+  try {
+    const {latest: x} = await api("?latest=1");
+    const at = x && new Date(x.at).toLocaleString("en-GB", {timeZone: "Asia/Kolkata", day: "numeric", month: "long", hour: "numeric", minute: "2-digit", hour12: true});
+    $("last").textContent = x ? `Last upload: ${at}. It was camera ${x.camera}, recorded ${show(x.date, {day: "numeric", month: "long"})} at ${x.start}.` : "Nothing uploaded yet.";
+  } catch (e) {
+    $("last").textContent = "Could not check the last upload.";
+  }
+}
+
 async function start() {
   links.clear();
   $("login").hidden = true;
   $("app").hidden = false;
+  showLast();  // not awaited: the calendar need not wait for it
   await load(api().then(showCameras));
 }
 

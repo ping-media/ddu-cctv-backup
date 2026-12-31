@@ -4,6 +4,8 @@ GET  /api                          -> {"cameras": [2, 3], "first": "2026-12-25",
                                       first: first day with any recording; hours: what backup.py is set to store
 GET  /api?from=2026-12-01&to=2026-12-31
                                    -> {"days": {"2026-12-25": {"2": {"mp4": [9, 10], "cpv": [], "size": 1631000000}}}}
+GET  /api?latest=1                 -> {"latest": {"at": "...+00:00", "camera": 2, "date": "2026-12-25", "start": "09:00"}}
+                                      the video uploaded most recently, or null
 GET  /api?camera=2&date=2026-12-25 -> {"files": [{"start", "end", "size", "play", "download"}]}
                                       "play" is null for a .cpv, which browsers cannot show
 POST /api {"password": "..."}      -> signs in;  {"logout": true} -> signs out
@@ -49,7 +51,7 @@ def cameras(client):
 
 
 def camera_keys(client, camera, first="", last="~", page=1000):
-    """All recordings of one camera from day `first` to day `last`: (day, name match, size)."""
+    """All recordings of one camera from day `first` to day `last`: (day, name match, listing entry)."""
     prefix = f"cam{camera:02d}/"
     after = prefix + first
     while True:
@@ -60,7 +62,7 @@ def camera_keys(client, camera, first="", last="~", page=1000):
             if day > last:
                 return
             if m := NAME.fullmatch(name):
-                yield day, m, o["Size"]
+                yield day, m, o
         if not r.get("IsTruncated"):
             return
 
@@ -84,16 +86,27 @@ def overview(client):
 def summary(client, first, last):
     days = {}
     for cam, found in each_camera(client, lambda c: list(camera_keys(client, c, first, last))).items():
-        for day, m, size in found:
+        for day, m, o in found:
             d = days.setdefault(day, {}).setdefault(cam, {"mp4": [], "cpv": [], "size": 0})
             # Files can start a few seconds before or after the hour, so go by the middle of the recording
             start, end = (int(t[:2]) * 60 + int(t[3:5]) for t in (m[1], m[2]))
             d[m[3]].append((start + end) // 120)
-            d["size"] += size
+            d["size"] += o["Size"]
     for d in days.values():
         for hours in d.values():
             hours["cpv"] = [h for h in hours["cpv"] if h not in hours["mp4"]]
     return {"days": days}
+
+
+def latest(client):
+    """Upload time, not recording time: older days are often filled in later, so every name has to be looked at."""
+    def newest(cam):
+        return max(((o["LastModified"], cam, day, m[1][:5].replace(".", ":")) for day, m, o in camera_keys(client, cam)), default=None)
+    found = list(filter(None, each_camera(client, newest).values()))
+    if not found:
+        return {"latest": None}
+    at, camera, date, start = max(found)
+    return {"latest": {"at": at.isoformat(), "camera": camera, "date": date, "start": start}}
 
 
 def files(client, camera, date):
@@ -162,6 +175,8 @@ class handler(BaseHTTPRequestHandler):
         try:
             if not q:
                 return self.reply(200, overview(s3()))
+            if "latest" in q:
+                return self.reply(200, latest(s3()))
             if "from" in q:
                 try:
                     first, last = (dt.datetime.strptime(q.get(k, ""), "%Y-%m-%d").date() for k in ("from", "to"))

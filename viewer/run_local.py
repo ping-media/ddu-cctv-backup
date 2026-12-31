@@ -5,6 +5,7 @@ python3 viewer/run_local.py local-recordings   recordings from a folder laid out
 Needs boto3. Only this computer can open it.
 """
 import io, json, os, pathlib, re, sys
+from datetime import datetime, timezone
 from http.server import ThreadingHTTPServer
 from urllib.parse import unquote
 
@@ -24,7 +25,8 @@ class FolderBucket:
         if Delimiter:
             return {"CommonPrefixes": [{"Prefix": p.name + "/"} for p in sorted(FOLDER.glob("cam*"))]}
         files = {p.relative_to(FOLDER).as_posix(): p.stat().st_size for p in FOLDER.glob("cam*/*/*.mp4")}
-        return {"Contents": [{"Key": k, "Size": files[k]} for k in sorted(files) if k.startswith(Prefix) and k > StartAfter]}
+        return {"Contents": [{"Key": k, "Size": files[k], "LastModified": datetime.fromtimestamp((FOLDER / k).stat().st_mtime, timezone.utc)}
+                             for k in sorted(files) if k.startswith(Prefix) and k > StartAfter]}
 
     def generate_presigned_url(self, _, ExpiresIn, Params):
         return "/video/" + Params["Key"]
